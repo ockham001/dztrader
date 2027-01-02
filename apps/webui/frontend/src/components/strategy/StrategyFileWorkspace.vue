@@ -11,7 +11,9 @@
  * 内联 `role="dialog"` 确认（`useFocusTrap` 焦点移入 / 框内循环 / 关闭还原 + Esc 取消；
  * 确认关闭丢弃草稿，确认切换保留原标签草稿与 dirty）。
  *
- * 边界：文件管理写操作归 #1315、操作记录 / 回收站历史 / 恢复归 #1316（本组件只接文本保存与未保存确认的对话框）；
+ * 边界：文件管理写操作归 #1315（#1380 起改为同目录重命名 + 每行「⋯」菜单：文件 = 重命名 / 下载 / 删除，
+ * 目录 = 重命名 / 删除；F2 在行聚焦时打开重命名；删除进回收站可恢复，受保护登记集合走强确认）、
+ * 操作记录 / 回收站历史 / 恢复归 #1316（本组件只接文本保存与未保存确认的对话框）；
  * 状态门禁以服务端响应的 `state` / `editable` / `read_only_reason` 为准。
  * 切换策略由宿主以 `:key="strategyId"` 重挂载（本组件同时 watch strategyId 自重置）。
  */
@@ -23,6 +25,8 @@ import { useFocusTrap, type FocusTrapHandle } from '@/composables/useFocusTrap'
 import StrategyFileAuditPanel from '@/components/strategy/StrategyFileAuditPanel.vue'
 import StrategyFilePreview from '@/components/strategy/StrategyFilePreview.vue'
 import StrategyFileTrashPanel from '@/components/strategy/StrategyFileTrashPanel.vue'
+import MoreMenu, { type MoreMenuItem } from '@/components/shared/MoreMenu.vue'
+import { triggerStrategyFileDownload } from '@/components/strategy/strategyFileDownload'
 import {
   entryIconName,
   StrategyFileIcon,
@@ -83,7 +87,7 @@ const pendingUnsaved = ref<PendingUnsaved | null>(null)
 const unsavedDialogEl = ref<HTMLElement | null>(null)
 const unsavedCancelEl = ref<HTMLButtonElement | null>(null)
 
-// #1315 文件管理：操作错误提示与新建 / 上传 / 移动 / 强确认对话框
+// #1315 文件管理：操作错误提示与新建 / 上传 / 重命名 / 强确认对话框（#1380）
 const operationError = ref('')
 type CreateKind = 'file' | 'directory'
 const createDialog = ref<{ kind: CreateKind } | null>(null)
@@ -97,11 +101,11 @@ const uploadTarget = ref('')
 const uploadSubmitting = ref(false)
 const uploadDialogEl = ref<HTMLElement | null>(null)
 const uploadTargetEl = ref<HTMLInputElement | null>(null)
-const moveDialog = ref<{ from: string; label: string } | null>(null)
-const moveTarget = ref('')
-const moveSubmitting = ref(false)
-const moveDialogEl = ref<HTMLElement | null>(null)
-const moveInputEl = ref<HTMLInputElement | null>(null)
+const renameDialog = ref<{ path: string; name: string; directory: string } | null>(null)
+const renameName = ref('')
+const renameSubmitting = ref(false)
+const renameDialogEl = ref<HTMLElement | null>(null)
+const renameInputEl = ref<HTMLInputElement | null>(null)
 interface PendingConfirm {
   message: string
   run: () => Promise<void> | void
@@ -125,14 +129,14 @@ const restoreSubmitting = ref(false)
 const restoreDialogEl = ref<HTMLElement | null>(null)
 const restoreInputEl = ref<HTMLInputElement | null>(null)
 
-type ActiveDialog = 'unsaved' | 'confirm' | 'create' | 'upload' | 'move' | 'restore'
+type ActiveDialog = 'unsaved' | 'confirm' | 'create' | 'upload' | 'rename' | 'restore'
 /** 任一时刻只渲染一个 modal 对话框：强确认 / 未保存优先，其次输入对话框（底层状态保留）。 */
 const visibleDialog = computed<ActiveDialog | null>(() => {
   if (pendingConfirm.value !== null) return 'confirm'
   if (pendingUnsaved.value !== null) return 'unsaved'
   if (createDialog.value !== null) return 'create'
   if (uploadDialog.value) return 'upload'
-  if (moveDialog.value !== null) return 'move'
+  if (renameDialog.value !== null) return 'rename'
   if (restoreDialog.value !== null) return 'restore'
   return null
 })
@@ -141,7 +145,7 @@ const operationDialogOpen = computed<boolean>(() => (
   pendingConfirm.value !== null
   || createDialog.value !== null
   || uploadDialog.value
-  || moveDialog.value !== null
+  || renameDialog.value !== null
   || restoreDialog.value !== null
 ))
 
@@ -162,10 +166,10 @@ const uploadTrap = useFocusTrap({
   container: uploadDialogEl,
   initialFocus: uploadTargetEl,
 })
-const moveTrap = useFocusTrap({
-  active: computed(() => visibleDialog.value === 'move'),
-  container: moveDialogEl,
-  initialFocus: moveInputEl,
+const renameTrap = useFocusTrap({
+  active: computed(() => visibleDialog.value === 'rename'),
+  container: renameDialogEl,
+  initialFocus: renameInputEl,
 })
 const confirmTrap = useFocusTrap({
   active: computed(() => visibleDialog.value === 'confirm'),
@@ -184,7 +188,7 @@ const dialogClosers: Array<{ trap: FocusTrapHandle; close: () => void }> = [
   { trap: unsavedTrap, close: cancelUnsaved },
   { trap: createTrap, close: closeCreateDialog },
   { trap: uploadTrap, close: closeUploadDialog },
-  { trap: moveTrap, close: closeMoveDialog },
+  { trap: renameTrap, close: closeRenameDialog },
   { trap: restoreTrap, close: closeRestoreDialog },
 ]
 
@@ -313,9 +317,9 @@ function resetWorkspaceState(): void {
   uploadFile.value = null
   uploadTarget.value = ''
   uploadSubmitting.value = false
-  moveDialog.value = null
-  moveTarget.value = ''
-  moveSubmitting.value = false
+  renameDialog.value = null
+  renameName.value = ''
+  renameSubmitting.value = false
   pendingConfirm.value = null
   activePanel.value = null
   restoreDialog.value = null
@@ -559,7 +563,7 @@ function cancelUnsaved(): void {
   pendingUnsaved.value = null
 }
 
-// ===== #1315 文件管理（新建 / 上传 / 移动 / 删除，以服务端 state 为门禁权威）=====
+// ===== #1315 文件管理（新建 / 上传 / 同目录重命名 / 下载 / 删除，以服务端 state 为门禁权威；#1380）=====
 function findLoadedEntry(path: string): StrategyWorkspaceEntry | undefined {
   for (const entries of Object.values(entriesByDir.value)) {
     const found = entries.find(entry => entry.path === path)
@@ -591,7 +595,7 @@ function showOperationError(error: unknown, context: 'general' | 'upload' = 'gen
   operationError.value = strategyFileOperationErrorText(error, context)
 }
 
-/** 删除 / 移动成功后关闭受影响的已打开标签（精确路径或目录前缀），并修正活动标签 */
+/** 删除 / 重命名成功后关闭受影响的已打开标签（精确路径或目录前缀），并修正活动标签 */
 function closeTabsUnderPath(path: string): void {
   const prefix = `${path}/`
   const removedKeys = tabs.value
@@ -624,7 +628,7 @@ function cancelConfirm(): void {
 function openCreateDialog(kind: CreateKind): void {
   if (pendingUnsaved.value || pendingConfirm.value) return
   closeUploadDialog()
-  closeMoveDialog()
+  closeRenameDialog()
   closeRestoreDialog()
   operationError.value = ''
   createPath.value = ''
@@ -671,23 +675,10 @@ function uploadOverwriteMessage(path: string, entry: StrategyWorkspaceEntry): st
   return `目标「${path}」已存在，覆盖后不可撤销。`
 }
 
-function replaceConfirmMessage(entry: StrategyWorkspaceEntry): string {
-  if (isEntryExe(entry)) {
-    return '将替换入口可执行文件并保留其权限位，失败时旧文件保持原样。'
-  }
-  if (entry.is_log === true) {
-    return `将替换日志文件「${entry.name}」，历史内容将被覆盖，操作不可撤销。`
-  }
-  if (entry.registered === true) {
-    return `将替换已登记文件「${entry.name}」，可能影响策略运行与登记路径。`
-  }
-  return `将覆盖已有文件「${entry.name}」，操作不可撤销。`
-}
-
 function openUploadDialog(): void {
   if (pendingUnsaved.value || pendingConfirm.value) return
   closeCreateDialog()
-  closeMoveDialog()
+  closeRenameDialog()
   closeRestoreDialog()
   operationError.value = ''
   uploadFile.value = null
@@ -758,136 +749,259 @@ async function runUpload(path: string, file: File, confirmed: boolean): Promise<
   }
 }
 
-function onReplaceInputChange(entry: StrategyWorkspaceEntry, event: Event): void {
-  if (workspaceState.value !== 'writable' || pendingUnsaved.value || pendingConfirm.value) return
-  const input = event.target as HTMLInputElement | null
-  const file = input?.files?.[0] ?? null
-  if (!file) return
-  closeRestoreDialog()
+// --- 行内「⋯」菜单（#1380；文件 = 重命名 / 下载 / 删除，目录 = 重命名 / 删除）---
+function parentDirectory(path: string): string {
+  const slash = path.lastIndexOf('/')
+  return slash >= 0 ? path.slice(0, slash) : ''
+}
+
+function joinDirectoryPath(directory: string, name: string): string {
+  return directory ? `${directory}/${name}` : name
+}
+
+function renameBlockedReason(entry: StrategyWorkspaceEntry): string {
+  if (entry.type === 'symlink') return '符号链接不可重命名'
+  if (workspaceState.value !== 'writable') return '运行中 / 受保护策略只读，不能重命名'
+  return ''
+}
+
+function downloadBlockedReason(entry: StrategyWorkspaceEntry): string {
+  if (entry.type === 'symlink') return '符号链接不可下载'
+  return ''
+}
+
+function deleteBlockedReason(entry: StrategyWorkspaceEntry): string {
+  if (entry.type === 'symlink') return '符号链接不可删除'
+  if (workspaceState.value !== 'writable') return '运行中 / 受保护策略只读，不能删除'
+  return ''
+}
+
+function rowMenuItems(entry: StrategyWorkspaceEntry): MoreMenuItem[] {
+  const renameBlocked = renameBlockedReason(entry)
+  const deleteBlocked = deleteBlockedReason(entry)
+  const items: MoreMenuItem[] = [
+    {
+      key: 'rename',
+      label: '重命名',
+      icon: 'Edit-2',
+      disabled: renameBlocked !== '',
+      title: renameBlocked || `重命名 ${entry.name}`,
+    },
+  ]
+  if (entry.type !== 'directory') {
+    const downloadBlocked = downloadBlockedReason(entry)
+    items.push({
+      key: 'download',
+      label: '下载',
+      icon: 'download',
+      disabled: downloadBlocked !== '',
+      title: downloadBlocked || `下载 ${entry.name}`,
+    })
+  }
+  items.push({
+    key: 'delete',
+    label: '删除',
+    icon: 'Delete',
+    danger: true,
+    separatorBefore: true,
+    disabled: deleteBlocked !== '',
+    title: deleteBlocked || `删除 ${entry.name}`,
+  })
+  return items
+}
+
+function rowMenuTriggerTestId(path: string): string {
+  return `strategy-file-row-more-${path}`
+}
+
+function onRowMenuSelect(row: TreeRow, key: string): void {
+  if (!row.entry) return
+  onEntryMenuAction(row.entry, key)
+}
+
+function onEntryMenuAction(entry: StrategyWorkspaceEntry, key: string): void {
+  if (key === 'rename') openRenameDialog(entry)
+  else if (key === 'download') void downloadEntry(entry)
+  else if (key === 'delete') openDeleteDialog(entry)
+}
+
+/** 行聚焦 F2：打开该行重命名（仅行按钮聚焦时生效，不是全局快捷键） */
+function onEntryKeydown(event: KeyboardEvent, entry: StrategyWorkspaceEntry): void {
+  if (event.key !== 'F2') return
+  if (workspaceState.value !== 'writable' || entry.type === 'symlink') return
+  if (pendingUnsaved.value || pendingConfirm.value || renameDialog.value !== null) return
+  event.preventDefault()
+  openRenameDialog(entry)
+}
+
+async function downloadEntry(entry: StrategyWorkspaceEntry): Promise<void> {
+  if (entry.type === 'directory' || entry.type === 'symlink') return
   operationError.value = ''
-  pendingConfirm.value = {
-    message: replaceConfirmMessage(entry),
-    run: async () => { await runUpload(entry.path, file, true) },
+  try {
+    const blob = await strategiesApi.filesDownload(props.strategyId, entry.path)
+    triggerStrategyFileDownload(blob, entry.name)
+  } catch (error) {
+    operationError.value = strategyFileErrorText(error)
   }
 }
 
-// --- 删除（仅可写态；全部先强确认）---
-function deleteConsequence(entry: StrategyWorkspaceEntry): string {
+// --- 删除（仅可写态；先确认并说明进回收站可恢复；受保护登记集合走强确认，其余由服务端 409 确认流程处理）---
+function deleteConfirmMessage(entry: StrategyWorkspaceEntry): string {
   if (isEntryExe(entry)) {
-    return `将删除入口可执行文件「${entry.name}」，策略将无法按登记路径启动，删除后不可撤销。`
+    return `将删除入口可执行文件「${entry.name}」，策略将无法按登记路径启动；将移入回收站，可恢复。`
   }
   if (entry.is_log === true) {
-    return `将删除日志文件「${entry.name}」，历史日志内容将丢失，删除后不可撤销。`
+    return `将删除日志文件「${entry.name}」，历史日志内容将移入回收站，可恢复。`
   }
   if (entry.registered === true) {
-    return `将删除已登记文件「${entry.name}」，策略登记路径将失效，删除后不可撤销。`
+    return `将删除已登记文件「${entry.name}」，策略登记路径将失效；将移入回收站，可恢复。`
   }
   if (entry.type === 'directory') {
     const extra = directoryContainsProtected(entry.path) ? '（目录内含已登记项）' : ''
-    return `将递归删除目录「${entry.name}」及其全部内容${extra}，删除后不可撤销。`
+    return `将递归删除目录「${entry.name}」及其全部内容${extra}；将移入回收站，可恢复。`
   }
-  return `确认删除「${entry.name}」？删除后不可撤销。`
+  return `确认删除「${entry.name}」？将移入回收站，可恢复。`
+}
+
+function deleteNeedsConfirm(entry: StrategyWorkspaceEntry): boolean {
+  return entry.type === 'directory'
+    ? directoryContainsProtected(entry.path)
+    : isProtectedEntry(entry)
 }
 
 function openDeleteDialog(entry: StrategyWorkspaceEntry): void {
-  if (workspaceState.value !== 'writable' || pendingUnsaved.value || pendingConfirm.value) return
+  if (workspaceState.value !== 'writable' || entry.type === 'symlink'
+    || pendingUnsaved.value || pendingConfirm.value) return
   closeRestoreDialog()
   operationError.value = ''
+  const confirmed = deleteNeedsConfirm(entry)
   pendingConfirm.value = {
-    message: deleteConsequence(entry),
-    run: async () => { await runDelete(entry.path) },
+    message: deleteConfirmMessage(entry),
+    run: async () => { await runDelete(entry.path, confirmed) },
   }
 }
 
-async function runDelete(path: string): Promise<void> {
+async function runDelete(path: string, confirmed: boolean): Promise<void> {
   try {
-    await strategiesApi.filesDelete(props.strategyId, { path, confirm: true })
+    await strategiesApi.filesDelete(
+      props.strategyId,
+      confirmed ? { path, confirm: true } : { path },
+    )
     operationError.value = ''
     closeTabsUnderPath(path)
     await reloadTree()
     if (activePanel.value === 'trash') void trashPanelRef.value?.refresh()
   } catch (error) {
+    if (!confirmed && error instanceof ApiError && error.body?.code === 'confirmation_required') {
+      pendingConfirm.value = {
+        message: '该操作涉及受保护文件，需要确认后才能继续。',
+        run: async () => { await runDelete(path, true) },
+      }
+      return
+    }
     showOperationError(error)
   }
 }
 
-// --- 移动 / 重命名（仅可写态；本地可识别的受保护源先强确认；其余受保护目标由服务端 409 确认流程处理）---
-function moveConfirmMessage(from: string, to: string, entry: StrategyWorkspaceEntry | undefined): string {
+// --- 同目录重命名（仅可写态；对话框只改文件名；本地受保护源先强确认，其余服务端 409 确认流程处理）---
+function renameConfirmMessage(from: string, to: string, entry: StrategyWorkspaceEntry | undefined): string {
   if (entry && isEntryExe(entry)) {
-    return `将移动入口可执行文件「${from}」，可能影响策略启动与执行权限位，需要确认。`
+    return `将重命名入口可执行文件「${from}」为「${to}」，可能影响策略启动与执行权限位，需要确认。`
   }
   if (entry?.is_log === true) {
-    return `将移动日志文件「${from}」，日志登记路径可能受影响，需要确认。`
+    return `将重命名日志文件「${from}」为「${to}」，日志登记路径可能受影响，需要确认。`
   }
   if (entry?.registered === true) {
-    return `将移动已登记文件「${from}」，策略登记路径将失效，需要确认。`
+    return `将重命名已登记文件「${from}」为「${to}」，策略登记路径将失效，需要确认。`
   }
   if (entry?.type === 'directory' && directoryContainsProtected(from)) {
-    return `目录「${from}」含已登记项，移动可能影响策略登记路径，需要确认。`
+    return `目录「${from}」含已登记项，重命名为「${to}」可能影响策略登记路径，需要确认。`
   }
-  return `将移动「${from}」到「${to}」，需要确认。`
+  return `将重命名「${from}」为「${to}」，需要确认。`
 }
 
-function openMoveDialog(entry: StrategyWorkspaceEntry): void {
-  if (workspaceState.value !== 'writable' || pendingUnsaved.value || pendingConfirm.value) return
+function openRenameDialog(entry: StrategyWorkspaceEntry): void {
+  if (workspaceState.value !== 'writable' || entry.type === 'symlink') return
+  if (pendingUnsaved.value || pendingConfirm.value) return
   closeCreateDialog()
   closeUploadDialog()
   closeRestoreDialog()
   operationError.value = ''
-  moveDialog.value = { from: entry.path, label: entry.name }
-  moveTarget.value = entry.path
+  renameDialog.value = {
+    path: entry.path,
+    name: entry.name,
+    directory: parentDirectory(entry.path),
+  }
+  renameName.value = entry.name
 }
 
-function closeMoveDialog(): void {
-  moveDialog.value = null
-  moveSubmitting.value = false
+function closeRenameDialog(): void {
+  renameDialog.value = null
+  renameName.value = ''
+  renameSubmitting.value = false
 }
 
-async function submitMove(): Promise<void> {
-  const dialog = moveDialog.value
-  if (!dialog || moveSubmitting.value) return
-  const to = moveTarget.value.trim()
-  if (!to) {
-    operationError.value = '请输入目标路径'
+function validateRenameName(name: string): string {
+  if (name.length === 0) return '请输入文件名'
+  if (name.includes('/') || name.includes('\\')) return '文件名不能包含目录分隔符 / 或 \\'
+  if (name === '.' || name === '..') return '文件名不能为 . 或 ..'
+  return ''
+}
+
+async function submitRename(): Promise<void> {
+  const dialog = renameDialog.value
+  if (!dialog || renameSubmitting.value) return
+  const name = renameName.value
+  const validation = validateRenameName(name)
+  if (validation) {
+    operationError.value = validation
     return
   }
-  const entry = findLoadedEntry(dialog.from)
+  const target = joinDirectoryPath(dialog.directory, name)
+  const entry = findLoadedEntry(dialog.path)
   const sourceProtected = entry
     ? isProtectedEntry(entry)
-      || (entry.type === 'directory' && directoryContainsProtected(dialog.from))
+      || (entry.type === 'directory' && directoryContainsProtected(dialog.path))
     : false
+  // 本地只预判可识别的受保护源（含登记路径祖先目录）；目标受保护（如缺失的登记文件名）
+  // 由服务端 409 confirmation_required 走同一强确认重试流程。
   if (sourceProtected) {
     pendingConfirm.value = {
-      message: moveConfirmMessage(dialog.from, to, entry),
-      run: async () => { await runMove(dialog.from, to, true) },
+      message: renameConfirmMessage(dialog.path, target, entry),
+      run: async () => { await runRename(dialog.path, name, true) },
     }
     return
   }
-  await runMove(dialog.from, to, false)
+  await runRename(dialog.path, name, false)
 }
 
-async function runMove(from: string, to: string, confirmed: boolean): Promise<void> {
-  moveSubmitting.value = true
+async function runRename(path: string, name: string, confirmed: boolean): Promise<void> {
+  renameSubmitting.value = true
   try {
-    await strategiesApi.filesMove(
+    const response = await strategiesApi.filesRename(
       props.strategyId,
-      confirmed ? { from, to, confirm: true } : { from, to },
+      confirmed ? { path, name, confirm: true } : { path, name },
     )
     operationError.value = ''
-    closeTabsUnderPath(from)
-    closeMoveDialog()
+    const newPath = typeof response?.path === 'string' && response.path.length > 0
+      ? response.path
+      : joinDirectoryPath(parentDirectory(path), name)
+    closeTabsUnderPath(path)
+    if (newPath !== path) closeTabsUnderPath(newPath)
+    closeRenameDialog()
     await reloadTree()
+    if (activePanel.value === 'audit') void auditPanelRef.value?.refresh()
   } catch (error) {
     if (!confirmed && error instanceof ApiError && error.body?.code === 'confirmation_required') {
       pendingConfirm.value = {
         message: '该操作涉及受保护文件，需要确认后才能继续。',
-        run: async () => { await runMove(from, to, true) },
+        run: async () => { await runRename(path, name, true) },
       }
       return
     }
     showOperationError(error)
   } finally {
-    moveSubmitting.value = false
+    renameSubmitting.value = false
   }
 }
 
@@ -912,7 +1026,7 @@ function openRestoreDialog(item: StrategyWorkspaceTrashItem): void {
   if (pendingUnsaved.value || operationDialogOpen.value) return
   closeCreateDialog()
   closeUploadDialog()
-  closeMoveDialog()
+  closeRenameDialog()
   operationError.value = ''
   restoreTarget.value = ''
   restoreDialog.value = {
@@ -1166,6 +1280,7 @@ onBeforeUnmount(() => {
                   :data-entry-type="row.entry.type"
                   :aria-expanded="row.entry.type === 'directory' ? (isRowEntryExpanded(row) ? 'true' : 'false') : undefined"
                   @click="onRowClick(row)"
+                  @keydown="onEntryKeydown($event, row.entry)"
                 >
                   <span
                     v-if="row.entry.type === 'directory'"
@@ -1208,45 +1323,17 @@ onBeforeUnmount(() => {
                   </span>
                 </button>
                 <span
-                  v-if="workspaceState === 'writable' && row.entry.type !== 'symlink'"
-                  class="strategy-file-tree__ops"
+                  class="strategy-file-tree__menu"
+                  :data-entry-path="row.entry.path"
                 >
-                  <button
-                    type="button"
-                    class="strategy-file-tree__op"
-                    data-test="strategy-file-row-move"
-                    :data-entry-path="row.entry.path"
-                    :aria-label="`重命名或移动 ${row.entry.name}`"
-                    @click.stop="openMoveDialog(row.entry)"
-                  >
-                    移动
-                  </button>
-                  <button
-                    type="button"
-                    class="strategy-file-tree__op"
-                    data-test="strategy-file-row-delete"
-                    :data-entry-path="row.entry.path"
-                    :aria-label="`删除 ${row.entry.name}`"
-                    @click.stop="openDeleteDialog(row.entry)"
-                  >
-                    删除
-                  </button>
-                  <label
-                    v-if="row.entry.type === 'file'"
-                    class="strategy-file-tree__op strategy-file-tree__op--replace"
-                    data-test="strategy-file-row-replace"
-                    :data-entry-path="row.entry.path"
-                  >
-                    替换
-                    <input
-                      type="file"
-                      class="strategy-file-tree__replace-input"
-                      data-test="strategy-file-replace-input"
-                      :data-entry-path="row.entry.path"
-                      :aria-label="`上传替换 ${row.entry.name}`"
-                      @change="onReplaceInputChange(row.entry, $event)"
-                    />
-                  </label>
+                  <MoreMenu
+                    :items="rowMenuItems(row.entry)"
+                    :aria-label="`更多操作：${row.entry.name}`"
+                    :menu-aria-label="`${row.entry.name} 的更多操作`"
+                    :trigger-test-id="rowMenuTriggerTestId(row.entry.path)"
+                    :trigger-entry-path="row.entry.path"
+                    @select="onRowMenuSelect(row, $event)"
+                  />
                 </span>
                 </div>
               </template>
@@ -1385,45 +1472,54 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div
-          v-else-if="moveDialog && visibleDialog === 'move'"
-          ref="moveDialogEl"
+          v-else-if="renameDialog && visibleDialog === 'rename'"
+          ref="renameDialogEl"
           class="strategy-file-workspace__action-panel"
           role="dialog"
           aria-modal="true"
-          aria-labelledby="strategy-file-move-title"
+          aria-labelledby="strategy-file-rename-title"
           tabindex="-1"
-          data-test="strategy-file-move-dialog"
+          data-test="strategy-file-rename-dialog"
         >
-          <p id="strategy-file-move-title" class="strategy-file-workspace__action-title">
-            {{ moveDialog.label }} · 重命名 / 移动
+          <p
+            id="strategy-file-rename-title"
+            class="strategy-file-workspace__action-title"
+            data-test="strategy-file-rename-title"
+          >
+            重命名「{{ renameDialog.name }}」
           </p>
-          <label class="strategy-file-workspace__action-label" for="strategy-file-move-target">
-            目标路径（根相对）
+          <p class="strategy-file-workspace__confirm-message" data-test="strategy-file-rename-location">
+            当前路径：{{ renameDialog.path }}（所在目录：{{ renameDialog.directory || '根目录' }}；仅修改文件名，同目录生效）
+          </p>
+          <label class="strategy-file-workspace__action-label" for="strategy-file-rename-input">
+            文件名
           </label>
           <div class="ds-input strategy-file-workspace__action-input">
             <input
-              id="strategy-file-move-target"
-              ref="moveInputEl"
-              v-model="moveTarget"
+              id="strategy-file-rename-input"
+              ref="renameInputEl"
+              v-model="renameName"
               type="text"
-              data-test="strategy-file-move-target"
+              :placeholder="renameDialog.name"
+              data-test="strategy-file-rename-input"
+              @keydown.enter.prevent="submitRename()"
             />
           </div>
           <div class="strategy-file-workspace__action-actions">
             <button
               type="button"
               class="ds-btn ds-btn--primary ds-btn--sm"
-              data-test="strategy-file-move-submit"
-              :disabled="moveSubmitting"
-              @click="submitMove()"
+              data-test="strategy-file-rename-submit"
+              :disabled="renameSubmitting"
+              @click="submitRename()"
             >
               确定
             </button>
             <button
               type="button"
               class="ds-btn ds-btn--secondary ds-btn--sm"
-              data-test="strategy-file-move-cancel"
-              @click="closeMoveDialog"
+              data-test="strategy-file-rename-cancel"
+              @click="closeRenameDialog"
             >
               取消
             </button>
@@ -2113,52 +2209,33 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 
-.strategy-file-tree__ops {
+.strategy-file-tree__menu {
   display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--spacer-2);
   flex-shrink: 0;
+  opacity: 0;
+  pointer-events: none;
 }
 
-.strategy-file-tree__op {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  padding: var(--spacer-2) var(--spacer-4);
-  border: 1px solid var(--border-neutral-l1);
-  border-radius: var(--radius-xs);
-  background: var(--bg-base-secondary);
-  color: var(--text-secondary);
-  font-family: var(--font-family-default);
-  font-size: var(--body-xs-font-size);
-  line-height: var(--body-xs-line-height);
-  cursor: pointer;
-}
-
-/* #1375：hover 仅细指针设备生效，防触摸粘滞 */
+/* #1380：桌面细指针在行 hover 时显形（包 hover 媒体防触摸粘滞） */
 @media (hover: hover) {
-  .strategy-file-tree__op:hover {
-    border-color: var(--border-neutral-l2);
-    color: var(--text-default);
+  .strategy-file-tree__line:hover .strategy-file-tree__menu {
+    opacity: 1;
+    pointer-events: auto;
   }
 }
 
-.strategy-file-tree__op:focus-visible,
-.strategy-file-tree__replace-input:focus-visible {
-  outline: var(--border-width-focus) solid var(--border-focus);
-  outline-offset: 2px;
+/* 键盘聚焦到行内任意元素（行按钮 / 菜单触发器）时显形 */
+.strategy-file-tree__line:focus-within .strategy-file-tree__menu {
+  opacity: 1;
+  pointer-events: auto;
 }
 
-.strategy-file-tree__replace-input {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  overflow: hidden;
-  clip-path: inset(50%);
-  white-space: nowrap;
-  border: 0;
+/* 触屏（无 hover）常显 */
+@media (hover: none) {
+  .strategy-file-tree__menu {
+    opacity: 1;
+    pointer-events: auto;
+  }
 }
 
 .strategy-file-workspace__action-panel {

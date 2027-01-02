@@ -20,6 +20,7 @@
 #include "test_temp_dir.h"
 #include "test_util.h"
 
+#include <drogon/HttpAppFramework.h>
 #include <drogon/HttpRequest.h>
 #include <drogon/HttpResponse.h>
 #include <drogon/WebSocketConnection.h>
@@ -53,6 +54,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -525,8 +527,8 @@ protected:
         return invoke(&StrategyCtrl::create_workspace_file, admin_req(body.dump()), id);
     }
 
-    drogon::HttpResponsePtr call_move(const std::string& id, const nlohmann::json& body) {
-        return invoke(&StrategyCtrl::move_workspace_file, admin_req(body.dump()), id);
+    drogon::HttpResponsePtr call_rename(const std::string& id, const nlohmann::json& body) {
+        return invoke(&StrategyCtrl::rename_workspace_file, admin_req(body.dump()), id);
     }
 
     drogon::HttpResponsePtr call_delete(const std::string& id, const nlohmann::json& body) {
@@ -5769,7 +5771,7 @@ TEST_F(StrategyControllerTest, WorkspaceSaveConfigTargetWriteFailureReturns500Wi
 }
 
 // ============================================================================
-// 策略文件工作区管理端点（POST .../files/create|move|delete|upload；
+// 策略文件工作区管理端点（POST .../files/create|rename|delete|upload；
 // 契约 rest §2.14 / ADR 0099，issue #1315）
 // ============================================================================
 
@@ -5897,7 +5899,7 @@ TEST_F(StrategyControllerTest,
             invoke(&StrategyCtrl::create_workspace_file, user_req("{bad"), std::string(target)),
             drogon::k403Forbidden, "admin required", "admin_required");
         expect_code(
-            invoke(&StrategyCtrl::move_workspace_file, user_req("{bad"), std::string(target)),
+            invoke(&StrategyCtrl::rename_workspace_file, user_req("{bad"), std::string(target)),
             drogon::k403Forbidden, "admin required", "admin_required");
         expect_code(
             invoke(&StrategyCtrl::delete_workspace_file, user_req("{bad"), std::string(target)),
@@ -5922,7 +5924,7 @@ TEST_F(StrategyControllerTest,
             invoke(&StrategyCtrl::create_workspace_file, admin_req("{bad"), std::string(target)),
             drogon::k404NotFound, "strategy not found", "strategy_not_found");
         expect_code(
-            invoke(&StrategyCtrl::move_workspace_file, admin_req("{bad"), std::string(target)),
+            invoke(&StrategyCtrl::rename_workspace_file, admin_req("{bad"), std::string(target)),
             drogon::k404NotFound, "strategy not found", "strategy_not_found");
         expect_code(
             invoke(&StrategyCtrl::delete_workspace_file, admin_req("{bad"), std::string(target)),
@@ -6509,7 +6511,7 @@ TEST_F(StrategyControllerTest, WorkspaceUploadFailureReturns500FileWriteFailed) 
 }
 #endif
 
-TEST_F(StrategyControllerTest, WorkspaceMoveBodyValidationReturns400) {
+TEST_F(StrategyControllerTest, WorkspaceRenameBodyValidationReturns400) {
     const auto work = dir_ / "work";
     const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\n");
     make_file_with_content("work/note.txt", "old\n");
@@ -6517,45 +6519,61 @@ TEST_F(StrategyControllerTest, WorkspaceMoveBodyValidationReturns400) {
     set_status_json("stg_demo", nlohmann::json{{"state", "Stopped"}, {"restart_pending", false}});
 
     expect_code(
-        invoke(&StrategyCtrl::move_workspace_file, admin_req("{bad"), std::string("stg_demo")),
+        invoke(&StrategyCtrl::rename_workspace_file, admin_req("{bad"), std::string("stg_demo")),
         drogon::k400BadRequest, "invalid json", "invalid_json");
+    auto audits = audit_rows("stg_demo");
+    ASSERT_EQ(audits.size(), 1u);
+    EXPECT_EQ(audits[0].action, "rename");
+    EXPECT_EQ(audits[0].result, "failed");
+    EXPECT_EQ(audits[0].reason, "invalid_json");
+    EXPECT_EQ(audits[0].path, "");
+
     const std::vector<std::string> bad_bodies = {
         "[]",
         "\"text\"",
         "42",
         "null",
         nlohmann::json::object().dump(),
-        nlohmann::json{{"from", "note.txt"}}.dump(),
-        nlohmann::json{{"to", "moved.txt"}}.dump(),
-        nlohmann::json{{"from", 1}, {"to", "moved.txt"}}.dump(),
-        nlohmann::json{{"from", "note.txt"}, {"to", nullptr}}.dump(),
-        nlohmann::json{{"from", "note.txt"}, {"to", "moved.txt"}, {"confirm", "yes"}}.dump(),
-        nlohmann::json{{"from", "note.txt"}, {"to", "moved.txt"}, {"confirm", 1}}.dump(),
-        nlohmann::json{{"from", "note.txt"}, {"to", "moved.txt"}, {"confirm", nullptr}}.dump(),
+        nlohmann::json{{"name", "renamed.txt"}}.dump(),
+        nlohmann::json{{"path", "note.txt"}}.dump(),
+        nlohmann::json{{"path", 1}, {"name", "renamed.txt"}}.dump(),
+        nlohmann::json{{"path", "note.txt"}, {"name", nullptr}}.dump(),
+        nlohmann::json{{"path", "note.txt"}, {"name", "renamed.txt"}, {"confirm", "yes"}}.dump(),
+        nlohmann::json{{"path", "note.txt"}, {"name", "renamed.txt"}, {"confirm", 1}}.dump(),
+        nlohmann::json{{"path", "note.txt"}, {"name", "renamed.txt"}, {"confirm", nullptr}}.dump(),
         nlohmann::json{
-            {"from", "note.txt"}, {"to", "moved.txt"}, {"confirm", nlohmann::json::object()}}
+            {"path", "note.txt"}, {"name", "renamed.txt"}, {"confirm", nlohmann::json::object()}}
             .dump(),
     };
     for (const auto& body : bad_bodies) {
         SCOPED_TRACE(body);
         expect_code(
-            invoke(&StrategyCtrl::move_workspace_file, admin_req(body), std::string("stg_demo")),
+            invoke(&StrategyCtrl::rename_workspace_file, admin_req(body), std::string("stg_demo")),
             drogon::k400BadRequest, "bad request", "invalid_body");
     }
     EXPECT_EQ(list_dir_names(work), (std::vector<std::string>{"note.txt", "stg_demo"}));
+    audits = audit_rows("stg_demo");
+    ASSERT_EQ(audits.size(), 1u + bad_bodies.size());
+    for (const auto& row : audits) {
+        EXPECT_EQ(row.action, "rename");
+        EXPECT_EQ(row.result, "failed");
+        EXPECT_FALSE(row.size.has_value());
+        EXPECT_FALSE(row.sha256.has_value());
+    }
 }
 
-TEST_F(StrategyControllerTest, WorkspaceMoveInvalidPathsRootAndConflictsReturnExpectedCodes) {
+TEST_F(StrategyControllerTest, WorkspaceRenameInvalidPathsRootAndConflictsReturnExpectedCodes) {
     const auto work = dir_ / "work";
     const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\n");
     const std::string note = make_file_with_content("work/note.txt", "note\n");
     make_file_with_content("work/other.txt", "other\n");
     make_file_with_content("work/subdir/child.txt", "child\n");
+    make_file_with_content("work/subdir/extra.txt", "extra\n");
     prime_strategy_with("stg_demo", exe, {{"work_dir", work.string()}});
     set_status_json("stg_demo", nlohmann::json{{"state", "Stopped"}, {"restart_pending", false}});
     const std::string note_original = read_disk_bytes(note);
 
-    // 形状非法（from / to 任一）→ 400 invalid_path。
+    // path 语法非法 → 400 invalid_path。
     const std::vector<std::string> bad_paths = {
         "/abs",
         "../escape",
@@ -6574,60 +6592,100 @@ TEST_F(StrategyControllerTest, WorkspaceMoveInvalidPathsRootAndConflictsReturnEx
     };
     for (const std::string& path : bad_paths) {
         SCOPED_TRACE(path);
-        expect_code(call_move("stg_demo", nlohmann::json{{"from", path}, {"to", "moved.txt"}}),
-                    drogon::k400BadRequest, "invalid path", "invalid_path");
-        expect_code(call_move("stg_demo", nlohmann::json{{"from", "note.txt"}, {"to", path}}),
+        expect_code(
+            call_rename("stg_demo", nlohmann::json{{"path", path}, {"name", "renamed.txt"}}),
+            drogon::k400BadRequest, "invalid path", "invalid_path");
+    }
+    // name 单段文件名非法形态 → 400 invalid_path。
+    const std::vector<std::string> bad_names = {
+        "",
+        "a/b",
+        "a\\b",
+        "/abs",
+        ".",
+        "..",
+        "CON",
+        "con",
+        "NUL.txt",
+        "com1",
+        "LPT9.log",
+        "aux.txt",
+        "a:b",
+        "a|b",
+        "a<b",
+        "a>b",
+        "a?b",
+        "a*b",
+        "a\"b",
+        "trailing.",
+        "trailing ",
+        std::string("a\0b", 3),
+        std::string(1, '\x01'),
+        std::string(4097, 'a'),
+    };
+    for (const std::string& name : bad_names) {
+        SCOPED_TRACE(name);
+        expect_code(call_rename("stg_demo", nlohmann::json{{"path", "note.txt"}, {"name", name}}),
                     drogon::k400BadRequest, "invalid path", "invalid_path");
     }
     // 形状校验先于源存在性。
-    expect_code(call_move("stg_demo", nlohmann::json{{"from", "missing.txt"}, {"to", "../x"}}),
+    expect_code(call_rename("stg_demo", nlohmann::json{{"path", "missing.txt"}, {"name", "../x"}}),
+                drogon::k400BadRequest, "invalid path", "invalid_path");
+    expect_code(call_rename("stg_demo", nlohmann::json{{"path", "../x"}, {"name", "renamed.txt"}}),
                 drogon::k400BadRequest, "invalid path", "invalid_path");
 
-    // 源为根 → 403 file_forbidden。
-    expect_code(call_move("stg_demo", nlohmann::json{{"from", ""}, {"to", "moved.txt"}}),
+    // 源为根 → 403 file_forbidden（path 语法与 name 校验先于根判定）。
+    expect_code(call_rename("stg_demo", nlohmann::json{{"path", ""}, {"name", "renamed.txt"}}),
                 drogon::k403Forbidden, "file forbidden", "file_forbidden");
-    // 目标为根（已存在）→ 409 file_exists。
-    expect_code(call_move("stg_demo", nlohmann::json{{"from", "note.txt"}, {"to", ""}}),
-                drogon::k409Conflict, "file exists", "file_exists");
-
-    // 源缺失 → 404；目标父目录缺失 / 父项非目录 → 404。
-    expect_code(call_move("stg_demo", nlohmann::json{{"from", "missing.txt"}, {"to", "moved.txt"}}),
-                drogon::k404NotFound, "file not found", "file_not_found");
     expect_code(
-        call_move("stg_demo", nlohmann::json{{"from", "note.txt"}, {"to", "missing/moved.txt"}}),
+        call_rename("stg_demo",
+                    nlohmann::json{{"path", ""}, {"name", "renamed.txt"}, {"confirm", true}}),
+        drogon::k403Forbidden, "file forbidden", "file_forbidden");
+    expect_code(call_rename("stg_demo", nlohmann::json{{"path", ""}, {"name", "a/b"}}),
+                drogon::k400BadRequest, "invalid path", "invalid_path");
+
+    // 源缺失 → 404 file_not_found。
+    expect_code(
+        call_rename("stg_demo", nlohmann::json{{"path", "missing.txt"}, {"name", "renamed.txt"}}),
         drogon::k404NotFound, "file not found", "file_not_found");
     expect_code(
-        call_move("stg_demo", nlohmann::json{{"from", "note.txt"}, {"to", "other.txt/moved.txt"}}),
+        call_rename("stg_demo", nlohmann::json{{"path", "subdir/missing.txt"}, {"name", "x.txt"}}),
         drogon::k404NotFound, "file not found", "file_not_found");
 
-    // 目标已存在（文件 / 目录）→ 409 file_exists。
-    expect_code(call_move("stg_demo", nlohmann::json{{"from", "note.txt"}, {"to", "other.txt"}}),
-                drogon::k409Conflict, "file exists", "file_exists");
-    expect_code(call_move("stg_demo", nlohmann::json{{"from", "note.txt"}, {"to", "subdir"}}),
-                drogon::k409Conflict, "file exists", "file_exists");
-    expect_code(call_move("stg_demo", nlohmann::json{{"from", "note.txt"}, {"to", "note.txt"}}),
-                drogon::k409Conflict, "file exists", "file_exists");
-
-    // 移入自身子目录 / 自身路径前缀 → 400 invalid_path。
-    expect_code(call_move("stg_demo", nlohmann::json{{"from", "subdir"}, {"to", "subdir/sub"}}),
-                drogon::k400BadRequest, "invalid path", "invalid_path");
+    // 目标已存在（文件 / 目录 / 同名 / 子目录内）→ 409 file_exists。
     expect_code(
-        call_move("stg_demo", nlohmann::json{{"from", "subdir"}, {"to", "subdir/sub/deep"}}),
-        drogon::k400BadRequest, "invalid path", "invalid_path");
-    expect_code(call_move("stg_demo", nlohmann::json{{"from", "note.txt"}, {"to", "note.txt/x"}}),
-                drogon::k400BadRequest, "invalid path", "invalid_path");
+        call_rename("stg_demo", nlohmann::json{{"path", "note.txt"}, {"name", "other.txt"}}),
+        drogon::k409Conflict, "file exists", "file_exists");
+    expect_code(call_rename("stg_demo", nlohmann::json{{"path", "note.txt"}, {"name", "note.txt"}}),
+                drogon::k409Conflict, "file exists", "file_exists");
+    expect_code(call_rename("stg_demo", nlohmann::json{{"path", "note.txt"}, {"name", "subdir"}}),
+                drogon::k409Conflict, "file exists", "file_exists");
+    expect_code(call_rename("stg_demo", nlohmann::json{{"path", "subdir"}, {"name", "other.txt"}}),
+                drogon::k409Conflict, "file exists", "file_exists");
+    expect_code(call_rename("stg_demo",
+                            nlohmann::json{{"path", "subdir/child.txt"}, {"name", "extra.txt"}}),
+                drogon::k409Conflict, "file exists", "file_exists");
 
     // 所有拒绝分支不动磁盘。
     EXPECT_EQ(read_disk_bytes(note), note_original);
     EXPECT_EQ(list_dir_names(work),
               (std::vector<std::string>{"note.txt", "other.txt", "stg_demo", "subdir"}));
-    EXPECT_EQ(list_dir_names(work / "subdir"), std::vector<std::string>{"child.txt"});
+    EXPECT_EQ(list_dir_names(work / "subdir"),
+              (std::vector<std::string>{"child.txt", "extra.txt"}));
+    // 失败均记 rename 审计。
+    const auto audits = audit_rows("stg_demo");
+    ASSERT_FALSE(audits.empty());
+    for (const auto& row : audits) {
+        EXPECT_EQ(row.action, "rename");
+        EXPECT_EQ(row.result, "failed");
+    }
 }
 
-TEST_F(StrategyControllerTest, WorkspaceMoveSymlinkAndSystemPathsReturn403) {
+TEST_F(StrategyControllerTest, WorkspaceRenameSymlinkAndSystemPathsReturn403) {
     const auto work = dir_ / "work";
     const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\n");
     const std::string note = make_file_with_content("work/note.txt", "note\n");
+    make_file_with_content("work/other.txt", "other\n");
     prime_strategy_with("stg_demo", exe, {{"work_dir", work.string()}});
     set_status_json("stg_demo", nlohmann::json{{"state", "Stopped"}, {"restart_pending", false}});
 
@@ -6638,13 +6696,17 @@ TEST_F(StrategyControllerTest, WorkspaceMoveSymlinkAndSystemPathsReturn403) {
     ASSERT_FALSE(link_ec);
     std::filesystem::create_symlink(dir_ / "outside", work / "link_dir", link_ec);
     ASSERT_FALSE(link_ec);
-    expect_code(call_move("stg_demo", nlohmann::json{{"from", "link.txt"}, {"to", "moved.txt"}}),
-                drogon::k403Forbidden, "file forbidden", "file_forbidden");
+    // 源为符号链接 → 403 file_forbidden。
     expect_code(
-        call_move("stg_demo", nlohmann::json{{"from", "note.txt"}, {"to", "link_dir/moved.txt"}}),
+        call_rename("stg_demo", nlohmann::json{{"path", "link.txt"}, {"name", "renamed.txt"}}),
         drogon::k403Forbidden, "file forbidden", "file_forbidden");
-    expect_code(call_move("stg_demo", nlohmann::json{{"from", "link_dir"}, {"to", "moved_dir"}}),
-                drogon::k403Forbidden, "file forbidden", "file_forbidden");
+    expect_code(
+        call_rename("stg_demo", nlohmann::json{{"path", "link_dir"}, {"name", "renamed_dir"}}),
+        drogon::k403Forbidden, "file forbidden", "file_forbidden");
+    // 目标为符号链接 → 403 file_forbidden。
+    expect_code(
+        call_rename("stg_demo", nlohmann::json{{"path", "other.txt"}, {"name", "link.txt"}}),
+        drogon::k403Forbidden, "file forbidden", "file_forbidden");
     EXPECT_TRUE(list_dir_names(dir_ / "outside").empty());
 #endif
 
@@ -6658,22 +6720,29 @@ TEST_F(StrategyControllerTest, WorkspaceMoveSymlinkAndSystemPathsReturn403) {
     prime_strategy_with("stg_home", exe, {{"work_dir", home.string()}});
     set_status_json("stg_home", nlohmann::json{{"state", "Stopped"}, {"restart_pending", false}});
     expect_code(
-        call_move("stg_home", nlohmann::json{{"from", "configs/webui.json"}, {"to", "x.json"}}),
+        call_rename("stg_home", nlohmann::json{{"path", "configs/webui.json"}, {"name", "x.json"}}),
         drogon::k403Forbidden, "file forbidden", "file_forbidden");
     expect_code(
-        call_move("stg_home", nlohmann::json{{"from", "ok_home.txt"}, {"to", "configs/evil.json"}}),
+        call_rename("stg_home", nlohmann::json{{"path", "ok_home.txt"}, {"name", "configs"}}),
         drogon::k403Forbidden, "file forbidden", "file_forbidden");
-    expect_code(call_move("stg_home", nlohmann::json{{"from", "db"}, {"to", "db2"}}),
+    expect_code(call_rename("stg_home", nlohmann::json{{"path", "ok_home.txt"}, {"name", "db"}}),
                 drogon::k403Forbidden, "file forbidden", "file_forbidden");
-    EXPECT_FALSE(std::filesystem::exists(home / "configs" / "evil.json"));
+    expect_code(call_rename("stg_home", nlohmann::json{{"path", "db"}, {"name", "db2"}}),
+                drogon::k403Forbidden, "file forbidden", "file_forbidden");
+    prime_strategy_with("stg_sysroot", exe, {{"work_dir", dztrader::paths::logs().string()}});
+    set_status_json("stg_sysroot",
+                    nlohmann::json{{"state", "Stopped"}, {"restart_pending", false}});
+    expect_code(call_rename("stg_sysroot", nlohmann::json{{"path", "x.log"}, {"name", "y.log"}}),
+                drogon::k403Forbidden, "file forbidden", "file_forbidden");
+    EXPECT_FALSE(std::filesystem::exists(home / "configs" / "x.json"));
     EXPECT_TRUE(std::filesystem::exists(home / "ok_home.txt"));
 }
 
-TEST_F(StrategyControllerTest, WorkspaceMoveStateMatrix) {
+TEST_F(StrategyControllerTest, WorkspaceRenameStateMatrix) {
     const auto work = dir_ / "work";
     const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\n");
     const std::string deny_src = make_file_with_content("work/deny_src.txt", "deny\n");
-    const std::string move_src = make_file_with_content("work/move_src.txt", "move\n");
+    const std::string rename_src = make_file_with_content("work/rename_src.txt", "rename\n");
     const std::string crashed_src = make_file_with_content("work/crashed_src.txt", "crashed\n");
     const std::string default_src = make_file_with_content("work/default_src.txt", "default\n");
     prime_strategy_with("stg_demo", exe, {{"work_dir", work.string()}});
@@ -6697,78 +6766,109 @@ TEST_F(StrategyControllerTest, WorkspaceMoveStateMatrix) {
         SCOPED_TRACE(std::string(item.target) + "/" + item.state);
         set_status_json(item.target, nlohmann::json{{"state", item.state},
                                                     {"restart_pending", item.restart_pending}});
-        expect_code(
-            call_move(item.target, nlohmann::json{{"from", "deny_src.txt"}, {"to", "denied.txt"}}),
-            drogon::k409Conflict, "strategy read only", "strategy_read_only");
+        expect_code(call_rename(item.target,
+                                nlohmann::json{{"path", "deny_src.txt"}, {"name", "denied.txt"}}),
+                    drogon::k409Conflict, "strategy read only", "strategy_read_only");
         EXPECT_EQ(read_disk_bytes(deny_src), deny_original);
         EXPECT_FALSE(std::filesystem::exists(work / "denied.txt"));
+    }
+    auto audits = audit_rows("stg_demo");
+    ASSERT_EQ(audits.size(), 4u);
+    for (const auto& row : audits) {
+        EXPECT_EQ(row.action, "rename");
+        EXPECT_EQ(row.result, "failed");
+        EXPECT_EQ(row.reason, "strategy_read_only");
+        EXPECT_EQ(row.path, "denied.txt");
     }
 
     // writable（Stopped && enabled=false）→ 200。
     set_status_json("stg_demo", nlohmann::json{{"state", "Stopped"}, {"restart_pending", false}});
-    auto resp =
-        call_move("stg_demo", nlohmann::json{{"from", "move_src.txt"}, {"to", "moved.txt"}});
+    auto resp = call_rename("stg_demo",
+                            nlohmann::json{{"path", "rename_src.txt"}, {"name", "renamed.txt"}});
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
-    EXPECT_EQ(parse_body(resp),
-              (nlohmann::json{{"ok", true}, {"from", "move_src.txt"}, {"to", "moved.txt"}}));
-    EXPECT_FALSE(std::filesystem::exists(move_src));
-    EXPECT_EQ(read_disk_bytes((work / "moved.txt").string()), "move\n");
+    EXPECT_EQ(parse_body(resp), (nlohmann::json{{"ok", true}, {"path", "renamed.txt"}}));
+    EXPECT_FALSE(std::filesystem::exists(rename_src));
+    EXPECT_EQ(read_disk_bytes((work / "renamed.txt").string()), "rename\n");
 
     // Crashed + restart_pending=false 且 enabled=true 也 writable → 200。
     set_status_json("stg_enabled_stopped",
                     nlohmann::json{{"state", "Crashed"}, {"restart_pending", false}});
-    resp = call_move("stg_enabled_stopped",
-                     nlohmann::json{{"from", "crashed_src.txt"}, {"to", "crashed_moved.txt"}});
+    resp = call_rename("stg_enabled_stopped", nlohmann::json{{"path", "crashed_src.txt"},
+                                                             {"name", "crashed_renamed.txt"}});
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
-    EXPECT_EQ(read_disk_bytes((work / "crashed_moved.txt").string()), "crashed\n");
+    EXPECT_EQ(read_disk_bytes((work / "crashed_renamed.txt").string()), "crashed\n");
 
     // 缺状态条目默认 Stopped / restart_pending=false → writable。
-    resp = call_move("stg_default",
-                     nlohmann::json{{"from", "default_src.txt"}, {"to", "default_moved.txt"}});
+    resp = call_rename("stg_default", nlohmann::json{{"path", "default_src.txt"},
+                                                     {"name", "default_renamed.txt"}});
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
-    EXPECT_EQ(read_disk_bytes((work / "default_moved.txt").string()), "default\n");
+    EXPECT_EQ(read_disk_bytes((work / "default_renamed.txt").string()), "default\n");
+    // 成功 rename 审计（目标路径 + 目标文件 size/sha）。
+    audits = audit_rows("stg_demo");
+    ASSERT_EQ(audits.size(), 5u);
+    EXPECT_EQ(audits[0].action, "rename");
+    EXPECT_EQ(audits[0].path, "renamed.txt");
+    EXPECT_EQ(audits[0].result, "ok");
+    ASSERT_TRUE(audits[0].size.has_value());
+    EXPECT_EQ(*audits[0].size, 7);
+    ASSERT_TRUE(audits[0].sha256.has_value());
+    EXPECT_EQ(*audits[0].sha256, strategy_sha256_hex("rename\n"));
 }
 
-TEST_F(StrategyControllerTest, WorkspaceMoveRenameCrossDirectoryAndDirectorySucceed) {
+TEST_F(StrategyControllerTest, WorkspaceRenameFileAndDirectorySucceed) {
     const auto work = dir_ / "work";
     const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\n");
     const std::string note = make_file_with_content("work/note.txt", "hello\n");
     make_file_with_content("work/docs/readme.md", "doc\n");
-    std::filesystem::create_directories(work / "archive");
+    make_file_with_content("work/nested/inner/child.txt", "child\n");
     prime_strategy_with("stg_demo", exe, {{"work_dir", work.string()}});
     set_status_json("stg_demo", nlohmann::json{{"state", "Stopped"}, {"restart_pending", false}});
 
-    // 同父目录重命名。
-    auto resp = call_move("stg_demo", nlohmann::json{{"from", "note.txt"}, {"to", "note2.txt"}});
+    // 同目录文件改名。
+    auto resp =
+        call_rename("stg_demo", nlohmann::json{{"path", "note.txt"}, {"name", "note2.txt"}});
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
-    EXPECT_EQ(parse_body(resp),
-              (nlohmann::json{{"ok", true}, {"from", "note.txt"}, {"to", "note2.txt"}}));
+    EXPECT_EQ(parse_body(resp), (nlohmann::json{{"ok", true}, {"path", "note2.txt"}}));
     EXPECT_FALSE(std::filesystem::exists(note));
     EXPECT_EQ(read_disk_bytes((work / "note2.txt").string()), "hello\n");
 
-    // 跨目录移动。
-    resp = call_move("stg_demo", nlohmann::json{{"from", "note2.txt"}, {"to", "docs/note2.txt"}});
+    // 内部空格文件名合法。
+    resp =
+        call_rename("stg_demo", nlohmann::json{{"path", "note2.txt"}, {"name", "Note Final.txt"}});
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
-    EXPECT_EQ(parse_body(resp),
-              (nlohmann::json{{"ok", true}, {"from", "note2.txt"}, {"to", "docs/note2.txt"}}));
-    EXPECT_FALSE(std::filesystem::exists(work / "note2.txt"));
-    EXPECT_EQ(read_disk_bytes((work / "docs" / "note2.txt").string()), "hello\n");
+    EXPECT_EQ(parse_body(resp), (nlohmann::json{{"ok", true}, {"path", "Note Final.txt"}}));
+    EXPECT_EQ(read_disk_bytes((work / "Note Final.txt").string()), "hello\n");
 
-    // 目录移动（子项随迁）。
-    resp = call_move("stg_demo", nlohmann::json{{"from", "docs"}, {"to", "archive/docs"}});
+    // 子目录内文件改名（只改文件名，父目录不变）。
+    resp =
+        call_rename("stg_demo", nlohmann::json{{"path", "docs/readme.md"}, {"name", "readme2.md"}});
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
-    EXPECT_EQ(parse_body(resp),
-              (nlohmann::json{{"ok", true}, {"from", "docs"}, {"to", "archive/docs"}}));
+    EXPECT_EQ(parse_body(resp), (nlohmann::json{{"ok", true}, {"path", "docs/readme2.md"}}));
+    EXPECT_FALSE(std::filesystem::exists(work / "docs" / "readme.md"));
+    EXPECT_EQ(read_disk_bytes((work / "docs" / "readme2.md").string()), "doc\n");
+
+    // 目录改名（子项随迁）。
+    resp = call_rename("stg_demo", nlohmann::json{{"path", "docs"}, {"name", "docs2"}});
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(parse_body(resp), (nlohmann::json{{"ok", true}, {"path", "docs2"}}));
     EXPECT_FALSE(std::filesystem::exists(work / "docs"));
-    EXPECT_EQ(read_disk_bytes((work / "archive" / "docs" / "readme.md").string()), "doc\n");
-    EXPECT_EQ(read_disk_bytes((work / "archive" / "docs" / "note2.txt").string()), "hello\n");
-    EXPECT_EQ(list_dir_names(work), (std::vector<std::string>{"archive", "stg_demo"}));
+    EXPECT_EQ(read_disk_bytes((work / "docs2" / "readme2.md").string()), "doc\n");
+
+    // 嵌套目录改名（保持父目录）。
+    resp = call_rename("stg_demo", nlohmann::json{{"path", "nested/inner"}, {"name", "inner2"}});
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(parse_body(resp), (nlohmann::json{{"ok", true}, {"path", "nested/inner2"}}));
+    EXPECT_FALSE(std::filesystem::exists(work / "nested" / "inner"));
+    EXPECT_EQ(read_disk_bytes((work / "nested" / "inner2" / "child.txt").string()), "child\n");
+    EXPECT_EQ(list_dir_names(work),
+              (std::vector<std::string>{"Note Final.txt", "docs2", "nested", "stg_demo"}));
+    EXPECT_EQ(list_dir_names(work / "nested"), std::vector<std::string>{"inner2"});
     for (const auto& name : list_dir_names(work)) {
         EXPECT_FALSE(name.ends_with(".tmp")) << name;
     }
 }
 
-TEST_F(StrategyControllerTest, WorkspaceMoveProtectedTargetsRequireConfirm) {
+TEST_F(StrategyControllerTest, WorkspaceRenameProtectedPathsRequireConfirm) {
     const auto work = dir_ / "work";
     const std::string exe = make_file_with_content("work/bin/stg_demo", "#!/bin/sh\n");
     make_file_with_content("work/stg_other", "#!/bin/sh\n");
@@ -6777,6 +6877,7 @@ TEST_F(StrategyControllerTest, WorkspaceMoveProtectedTargetsRequireConfirm) {
     const std::string logs_file = make_file_with_content("work/logs/run.txt", "run\n");
     const std::string cfg = make_file_with_content("work/cfg.json", "{\"old\": true}\n");
     const std::string normal = make_file_with_content("work/normal.txt", "normal\n");
+    make_file_with_content("work/plain/keep.txt", "keep\n");
     const auto missing_cfg = work / "missing_cfg.json";
     prime_strategy_with("stg_demo", exe,
                         {{"work_dir", work.string()},
@@ -6785,22 +6886,28 @@ TEST_F(StrategyControllerTest, WorkspaceMoveProtectedTargetsRequireConfirm) {
                          {"config_path", cfg}});
     prime_strategy_with("stg_newcfg", (work / "stg_other").string(),
                         {{"work_dir", work.string()}, {"config_path", missing_cfg.string()}});
+    prime_strategy_with(
+        "stg_plaincfg", (work / "stg_other").string(),
+        {{"work_dir", work.string()}, {"config_path", (work / "future" / "cfg.json").string()}});
     set_status_json("stg_demo", nlohmann::json{{"state", "Stopped"}, {"restart_pending", false}});
     set_status_json("stg_newcfg", nlohmann::json{{"state", "Stopped"}, {"restart_pending", false}});
+    set_status_json("stg_plaincfg",
+                    nlohmann::json{{"state", "Stopped"}, {"restart_pending", false}});
 
-    // 未带 confirm：受保护源 / 受保护目录 / 日志 / 登记路径 → 409 confirmation_required。
+    // 未带 confirm：受保护源 / 受保护目录 / 日志 / 登记路径 / 目标命中受保护集合 → 409。
     const std::vector<nlohmann::json> denied_bodies = {
-        nlohmann::json{{"from", "bin/stg_demo"}, {"to", "bin/stg_demo2"}},
-        nlohmann::json{{"from", "bin"}, {"to", "bin2"}},
-        nlohmann::json{{"from", "app.log"}, {"to", "app2.log"}},
-        nlohmann::json{{"from", "README.md"}, {"to", "README2.md"}},
-        nlohmann::json{{"from", "logs"}, {"to", "logs2"}},
-        nlohmann::json{{"from", "logs/run.txt"}, {"to", "logs/run2.txt"}},
-        nlohmann::json{{"from", "cfg.json"}, {"to", "cfg2.json"}},
+        nlohmann::json{{"path", "bin/stg_demo"}, {"name", "stg_demo2"}},
+        nlohmann::json{{"path", "bin"}, {"name", "bin2"}},
+        nlohmann::json{{"path", "app.log"}, {"name", "app2.log"}},
+        nlohmann::json{{"path", "README.md"}, {"name", "README2.md"}},
+        nlohmann::json{{"path", "logs"}, {"name", "logs2"}},
+        nlohmann::json{{"path", "logs/run.txt"}, {"name", "run2.txt"}},
+        nlohmann::json{{"path", "cfg.json"}, {"name", "cfg2.json"}},
+        nlohmann::json{{"path", "normal.txt"}, {"name", "x.log"}},
     };
     for (const auto& body : denied_bodies) {
         SCOPED_TRACE(body.dump());
-        expect_code(call_move("stg_demo", body), drogon::k409Conflict, "confirmation required",
+        expect_code(call_rename("stg_demo", body), drogon::k409Conflict, "confirmation required",
                     "confirmation_required");
     }
     // 拒绝分支不改磁盘：全部源仍在、目标不出现。
@@ -6814,49 +6921,59 @@ TEST_F(StrategyControllerTest, WorkspaceMoveProtectedTargetsRequireConfirm) {
     EXPECT_FALSE(std::filesystem::exists(work / "app2.log"));
     EXPECT_FALSE(std::filesystem::exists(work / "logs2"));
     EXPECT_FALSE(std::filesystem::exists(work / "cfg2.json"));
+    EXPECT_FALSE(std::filesystem::exists(work / "x.log"));
 
     // confirm:true 后逐一放行（目录含登记 exe / logs_dir 本身 / logs 子树 / 配置 / 日志）。
-    auto confirmed_move = [this](const std::string& from, const std::string& to) {
+    auto confirmed_rename = [this](const std::string& id, const std::string& from,
+                                   const std::string& to, const std::string& expected_path) {
         auto resp =
-            call_move("stg_demo", nlohmann::json{{"from", from}, {"to", to}, {"confirm", true}});
+            call_rename(id, nlohmann::json{{"path", from}, {"name", to}, {"confirm", true}});
         EXPECT_EQ(resp->getStatusCode(), drogon::k200OK) << from << " -> " << to;
         if (resp->getStatusCode() == drogon::k200OK) {
-            EXPECT_EQ(parse_body(resp), (nlohmann::json{{"ok", true}, {"from", from}, {"to", to}}));
+            EXPECT_EQ(parse_body(resp), (nlohmann::json{{"ok", true}, {"path", expected_path}}));
         }
         return resp;
     };
-    confirmed_move("app.log", "app2.log");
-    confirmed_move("README.md", "README2.md");
-    confirmed_move("logs/run.txt", "logs/run2.txt");
-    confirmed_move("cfg.json", "cfg2.json");
-    confirmed_move("bin", "bin2");
+    confirmed_rename("stg_demo", "app.log", "app2.log", "app2.log");
+    confirmed_rename("stg_demo", "README.md", "README2.md", "README2.md");
+    confirmed_rename("stg_demo", "logs/run.txt", "run2.txt", "logs/run2.txt");
+    confirmed_rename("stg_demo", "cfg.json", "cfg2.json", "cfg2.json");
+    confirmed_rename("stg_demo", "bin", "bin2", "bin2");
     EXPECT_TRUE(std::filesystem::exists(work / "bin2" / "stg_demo"));
-    confirmed_move("logs", "logs2");
+    confirmed_rename("stg_demo", "logs", "logs2", "logs2");
     EXPECT_TRUE(std::filesystem::exists(work / "logs2" / "run2.txt"));
     EXPECT_FALSE(std::filesystem::exists(work / "logs"));
 
     // 目标属于受保护登记路径（缺失的 config_path）且无 confirm → 409；confirm 后放行。
-    expect_code(
-        call_move("stg_newcfg", nlohmann::json{{"from", "normal.txt"}, {"to", "missing_cfg.json"}}),
-        drogon::k409Conflict, "confirmation required", "confirmation_required");
+    expect_code(call_rename("stg_newcfg",
+                            nlohmann::json{{"path", "normal.txt"}, {"name", "missing_cfg.json"}}),
+                drogon::k409Conflict, "confirmation required", "confirmation_required");
     EXPECT_FALSE(std::filesystem::exists(missing_cfg));
-    auto resp = call_move(
-        "stg_newcfg",
-        nlohmann::json{{"from", "normal.txt"}, {"to", "missing_cfg.json"}, {"confirm", true}});
+    auto resp =
+        confirmed_rename("stg_newcfg", "normal.txt", "missing_cfg.json", "missing_cfg.json");
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
     EXPECT_EQ(read_disk_bytes(missing_cfg.string()), "normal\n");
+
+    // 目标目录作为登记路径祖先：源目录本身不受保护也需 confirm。
+    expect_code(call_rename("stg_plaincfg", nlohmann::json{{"path", "plain"}, {"name", "future"}}),
+                drogon::k409Conflict, "confirmation required", "confirmation_required");
+    EXPECT_TRUE(std::filesystem::exists(work / "plain" / "keep.txt"));
+    EXPECT_FALSE(std::filesystem::exists(work / "future"));
+    resp = confirmed_rename("stg_plaincfg", "plain", "future", "future");
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    EXPECT_TRUE(std::filesystem::exists(work / "future" / "keep.txt"));
+    EXPECT_FALSE(std::filesystem::exists(work / "plain"));
 }
 
 #if !defined(_WIN32)
-TEST_F(StrategyControllerTest, WorkspaceMoveFailureReturns500FileWriteFailed) {
+TEST_F(StrategyControllerTest, WorkspaceRenameFailureReturns500FileWriteFailed) {
     if (::geteuid() == 0) {
         GTEST_SKIP() << "root bypasses directory permissions";
     }
     const auto work = dir_ / "work";
     const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\n");
-    const std::string note = make_file_with_content("work/note.txt", "note\n");
+    const std::string note = make_file_with_content("work/ro/note.txt", "note\n");
     const auto ro_dir = work / "ro";
-    std::filesystem::create_directories(ro_dir);
     std::error_code perms_ec;
     std::filesystem::permissions(
         ro_dir, std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec,
@@ -6865,15 +6982,17 @@ TEST_F(StrategyControllerTest, WorkspaceMoveFailureReturns500FileWriteFailed) {
     prime_strategy_with("stg_demo", exe, {{"work_dir", work.string()}});
     set_status_json("stg_demo", nlohmann::json{{"state", "Stopped"}, {"restart_pending", false}});
 
-    expect_code(call_move("stg_demo", nlohmann::json{{"from", "note.txt"}, {"to", "ro/moved.txt"}}),
-                drogon::k500InternalServerError, "file write failed", "file_write_failed");
+    expect_code(
+        call_rename("stg_demo", nlohmann::json{{"path", "ro/note.txt"}, {"name", "renamed.txt"}}),
+        drogon::k500InternalServerError, "file write failed", "file_write_failed");
     EXPECT_EQ(read_disk_bytes(note), "note\n");
-    EXPECT_TRUE(list_dir_names(ro_dir).empty());
+    EXPECT_EQ(list_dir_names(ro_dir), std::vector<std::string>{"note.txt"});
     const auto audits = audit_rows("stg_demo");
     ASSERT_FALSE(audits.empty());
-    EXPECT_EQ(audits[0].action, "move");
+    EXPECT_EQ(audits[0].action, "rename");
     EXPECT_EQ(audits[0].result, "failed");
     EXPECT_EQ(audits[0].reason, "write_failed");
+    EXPECT_EQ(audits[0].path, "ro/renamed.txt");
     std::filesystem::permissions(ro_dir, std::filesystem::perms::owner_all,
                                  std::filesystem::perm_options::replace, perms_ec);
 }
@@ -7303,29 +7422,30 @@ TEST_F(StrategyControllerTest, WorkspaceWriteBusyReturns409FileBusyAndConfigLock
         EXPECT_TRUE(std::filesystem::exists(victim));
         locks->release(paths);
     }
-    // move：from 或 to 任一占用 → 409 file_busy；空出后成功且两目标锁释放。
+    // rename：源或目标任一占用 → 409 file_busy；空出后成功且两目标锁释放。
     {
         auto from_paths = lock_paths_for(work / "src.txt");
         ASSERT_TRUE(locks->try_acquire(from_paths));
-        expect_code(
-            call_move("stg_demo", nlohmann::json{{"from", "src.txt"}, {"to", "moved_src.txt"}}),
-            drogon::k409Conflict, "file busy", "file_busy");
+        expect_code(call_rename("stg_demo",
+                                nlohmann::json{{"path", "src.txt"}, {"name", "renamed_src.txt"}}),
+                    drogon::k409Conflict, "file busy", "file_busy");
         locks->release(from_paths);
 
-        auto to_paths = lock_paths_for(work / "moved_src.txt");
+        auto to_paths = lock_paths_for(work / "renamed_src.txt");
         ASSERT_TRUE(locks->try_acquire(to_paths));
-        expect_code(
-            call_move("stg_demo", nlohmann::json{{"from", "src.txt"}, {"to", "moved_src.txt"}}),
-            drogon::k409Conflict, "file busy", "file_busy");
+        expect_code(call_rename("stg_demo",
+                                nlohmann::json{{"path", "src.txt"}, {"name", "renamed_src.txt"}}),
+                    drogon::k409Conflict, "file busy", "file_busy");
         EXPECT_TRUE(std::filesystem::exists(src));
         locks->release(to_paths);
         EXPECT_TRUE(is_unlocked(from_paths));
         EXPECT_TRUE(is_unlocked(to_paths));
 
-        auto resp =
-            call_move("stg_demo", nlohmann::json{{"from", "src.txt"}, {"to", "moved_src.txt"}});
+        auto resp = call_rename("stg_demo",
+                                nlohmann::json{{"path", "src.txt"}, {"name", "renamed_src.txt"}});
         ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
-        EXPECT_EQ(read_disk_bytes((work / "moved_src.txt").string()), "src\n");
+        EXPECT_EQ(parse_body(resp), (nlohmann::json{{"ok", true}, {"path", "renamed_src.txt"}}));
+        EXPECT_EQ(read_disk_bytes((work / "renamed_src.txt").string()), "src\n");
         EXPECT_TRUE(is_unlocked(from_paths));
         EXPECT_TRUE(is_unlocked(to_paths));
     }
@@ -8090,7 +8210,28 @@ TEST_F(StrategyControllerTest, WorkspaceNewEndpointsAdminOnlyReturn403) {
                 "strategy_not_found");
 }
 
-TEST_F(StrategyControllerTest, WorkspaceCreateMoveRenameAndDownloadRecordAudits) {
+// #1380：路由表 / 方法表回归——`/files/rename` 注册、`/files/move` 不存在（无兼容层）。
+TEST_F(StrategyControllerTest, WorkspaceRoutesExposeRenameAndNotMove) {
+    StrategyCtrl::initPathRouting();
+    bool has_rename = false;
+    bool has_move = false;
+    for (const auto& [path, method, description] : drogon::app().getHandlersInfo()) {
+        if (method != drogon::Post) {
+            continue;
+        }
+        if (path == "/api/strategies/{1}/files/rename") {
+            has_rename = true;
+            EXPECT_NE(description.find("rename_workspace_file"), std::string::npos) << description;
+        }
+        if (path == "/api/strategies/{1}/files/move") {
+            has_move = true;
+        }
+    }
+    EXPECT_TRUE(has_rename);
+    EXPECT_FALSE(has_move);
+}
+
+TEST_F(StrategyControllerTest, WorkspaceCreateRenameAndDownloadRecordAudits) {
     const auto work = dir_ / "work";
     const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\n");
     const std::string cfg_content = "{\"k\": 1}\n";
@@ -8106,24 +8247,29 @@ TEST_F(StrategyControllerTest, WorkspaceCreateMoveRenameAndDownloadRecordAudits)
     ASSERT_EQ(resp->getStatusCode(), drogon::k201Created);
     resp = call_create("stg_demo", nlohmann::json{{"path", "folder"}, {"kind", "directory"}});
     ASSERT_EQ(resp->getStatusCode(), drogon::k201Created);
-    resp = call_move("stg_demo", nlohmann::json{{"from", "a.txt"}, {"to", "folder/a.txt"}});
+    resp = call_rename("stg_demo", nlohmann::json{{"path", "a.txt"}, {"name", "b.txt"}});
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
-    resp = call_move("stg_demo", nlohmann::json{{"from", "folder/a.txt"}, {"to", "folder/b.txt"}});
+    EXPECT_EQ(parse_body(resp), (nlohmann::json{{"ok", true}, {"path", "b.txt"}}));
+    resp = call_rename("stg_demo", nlohmann::json{{"path", "folder"}, {"name", "folder2"}});
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(parse_body(resp), (nlohmann::json{{"ok", true}, {"path", "folder2"}}));
 
     auto audits = audit_rows("stg_demo");
     ASSERT_EQ(audits.size(), 4u);
     EXPECT_EQ(audits[0].action, "rename");
-    EXPECT_EQ(audits[0].path, "folder/b.txt");
+    EXPECT_EQ(audits[0].path, "folder2");
     EXPECT_EQ(audits[0].result, "ok");
     EXPECT_EQ(audits[0].actor, "admin");
-    ASSERT_TRUE(audits[0].size.has_value());
-    EXPECT_EQ(*audits[0].size, 0);
-    ASSERT_TRUE(audits[0].sha256.has_value());
-    EXPECT_EQ(*audits[0].sha256, strategy_sha256_hex(""));
-    EXPECT_EQ(audits[1].action, "move");
-    EXPECT_EQ(audits[1].path, "folder/a.txt");
+    EXPECT_FALSE(audits[0].size.has_value());
+    EXPECT_FALSE(audits[0].sha256.has_value());
+    EXPECT_EQ(audits[1].action, "rename");
+    EXPECT_EQ(audits[1].path, "b.txt");
     EXPECT_EQ(audits[1].result, "ok");
+    EXPECT_EQ(audits[1].actor, "admin");
+    ASSERT_TRUE(audits[1].size.has_value());
+    EXPECT_EQ(*audits[1].size, 0);
+    ASSERT_TRUE(audits[1].sha256.has_value());
+    EXPECT_EQ(*audits[1].sha256, strategy_sha256_hex(""));
     EXPECT_EQ(audits[2].action, "create");
     EXPECT_EQ(audits[2].path, "folder");
     EXPECT_EQ(audits[2].result, "ok");
@@ -8136,20 +8282,20 @@ TEST_F(StrategyControllerTest, WorkspaceCreateMoveRenameAndDownloadRecordAudits)
     EXPECT_EQ(*audits[3].sha256, strategy_sha256_hex(""));
 
     // 工作区下载成功写 ok 审计（size=文件大小，sha256 不计算）。
-    resp = invoke(&StrategyCtrl::download_workspace_file,
-                  with_param(admin_req(), "path", "folder/b.txt"), std::string("stg_demo"));
+    resp = invoke(&StrategyCtrl::download_workspace_file, with_param(admin_req(), "path", "b.txt"),
+                  std::string("stg_demo"));
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
     audits = audit_rows("stg_demo");
     ASSERT_EQ(audits.size(), 5u);
     EXPECT_EQ(audits[0].action, "download");
-    EXPECT_EQ(audits[0].path, "folder/b.txt");
+    EXPECT_EQ(audits[0].path, "b.txt");
     EXPECT_EQ(audits[0].result, "ok");
     ASSERT_TRUE(audits[0].size.has_value());
     EXPECT_EQ(*audits[0].size, 0);
     EXPECT_FALSE(audits[0].sha256.has_value());
 
     // 下载 Range 416 → failed range_not_satisfiable。
-    auto range_req = with_param(admin_req(), "path", "folder/b.txt");
+    auto range_req = with_param(admin_req(), "path", "b.txt");
     range_req->addHeader("Range", "bytes=0-0");
     resp = invoke(&StrategyCtrl::download_workspace_file, range_req, std::string("stg_demo"));
     ASSERT_EQ(resp->getStatusCode(), drogon::k416RequestedRangeNotSatisfiable);
@@ -8158,7 +8304,7 @@ TEST_F(StrategyControllerTest, WorkspaceCreateMoveRenameAndDownloadRecordAudits)
     EXPECT_EQ(audits[0].action, "download");
     EXPECT_EQ(audits[0].result, "failed");
     EXPECT_EQ(audits[0].reason, "range_not_satisfiable");
-    EXPECT_EQ(audits[0].path, "folder/b.txt");
+    EXPECT_EQ(audits[0].path, "b.txt");
 
     // 登记文件下载（旧快捷入口）写 download 审计，path=kind:config。
     resp = invoke(&StrategyCtrl::download_registered_file,
@@ -8183,6 +8329,52 @@ TEST_F(StrategyControllerTest, WorkspaceCreateMoveRenameAndDownloadRecordAudits)
     EXPECT_EQ(audits[0].result, "ok");
     ASSERT_TRUE(audits[0].size.has_value());
     EXPECT_EQ(*audits[0].size, 5);
+}
+
+TEST_F(StrategyControllerTest, WorkspaceAuditListsHistoricalMoveRows) {
+    const auto work = dir_ / "work";
+    const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\n");
+    make_file_with_content("work/note.txt", "note\n");
+    prime_strategy_with("stg_demo", exe, {{"work_dir", work.string()}});
+    set_status_json("stg_demo", nlohmann::json{{"state", "Stopped"}, {"restart_pending", false}});
+
+    // #1380 前的历史 move 审计行：直接写入审计表模拟遗留数据（不迁移 / 不改写）。
+    StrategyFileAuditInsert historical;
+    historical.ts = 1700000000000;
+    historical.actor = "admin";
+    historical.strategy_id = "stg_demo";
+    historical.path = "folder/a.txt";
+    historical.action = "move";
+    historical.result = "ok";
+    historical.size = 5;
+    historical.sha256 = strategy_sha256_hex("note\n");
+    ASSERT_GT(repo_->insert_strategy_file_audit(historical), 0);
+
+    auto resp = call_audit("stg_demo", "", "");
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    auto body = parse_body(resp);
+    ASSERT_EQ(body.at("items").size(), 1u);
+    const auto& item = body.at("items")[0];
+    EXPECT_EQ(item.at("action").get<std::string>(), "move");
+    EXPECT_EQ(item.at("path").get<std::string>(), "folder/a.txt");
+    EXPECT_EQ(item.at("result").get<std::string>(), "ok");
+    ASSERT_TRUE(item.contains("size"));
+    EXPECT_EQ(item.at("size").get<std::int64_t>(), 5);
+    EXPECT_EQ(item.at("sha256").get<std::string>(), strategy_sha256_hex("note\n"));
+
+    // 新增 rename 审计行排在历史 move 行之前，历史行仍可查询。
+    resp = call_rename("stg_demo", nlohmann::json{{"path", "note.txt"}, {"name", "note2.txt"}});
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    resp = call_audit("stg_demo", "", "");
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    body = parse_body(resp);
+    ASSERT_EQ(body.at("items").size(), 2u);
+    EXPECT_EQ(body.at("items")[0].at("action").get<std::string>(), "rename");
+    EXPECT_EQ(body.at("items")[0].at("path").get<std::string>(), "note2.txt");
+    const auto& old = body.at("items")[1];
+    EXPECT_EQ(old.at("action").get<std::string>(), "move");
+    EXPECT_EQ(old.at("path").get<std::string>(), "folder/a.txt");
+    EXPECT_EQ(old.at("ts").get<std::int64_t>(), 1700000000000);
 }
 
 TEST_F(StrategyControllerTest, WorkspaceVersionRetentionAndPersistentRepoReopen) {

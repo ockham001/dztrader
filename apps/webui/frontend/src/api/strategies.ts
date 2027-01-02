@@ -9,7 +9,7 @@ import type {
   StrategyWorkspaceAuditResponse,
   StrategyWorkspaceCreateBody, StrategyWorkspaceCreateResponse,
   StrategyWorkspaceDeleteBody, StrategyWorkspaceDeleteResponse,
-  StrategyWorkspaceMoveBody, StrategyWorkspaceMoveResponse,
+  StrategyWorkspaceRenameBody, StrategyWorkspaceRenameResponse,
   StrategyWorkspaceRestoreBody, StrategyWorkspaceRestoreResponse,
   StrategyWorkspaceSaveBody, StrategyWorkspaceSaveResponse,
   StrategyWorkspaceStatResponse, StrategyWorkspaceUploadResponse,
@@ -71,7 +71,7 @@ function strategyFilesQuery(
 //          /files/content?path=、/files/download?path=                     admin：策略文件工作区（#1313）
 // - PUT    /api/strategies/{id}/files/content                           admin：保存已有文本（#1314）
 // - POST   /api/strategies/{id}/files/upload?path=&confirm=0|1            admin：原始字节上传（#1315）
-// - POST   /api/strategies/{id}/files/create、/files/move、/files/delete admin：新建 / 移动 / 删除（#1315）
+// - POST   /api/strategies/{id}/files/create、/files/rename、/files/delete admin：新建 / 同目录重命名 / 删除（#1315/#1380）
 // - GET    /api/strategies/{id}/files/trash                                admin：回收站 / 版本快照列表（#1316）
 // - POST   /api/strategies/{id}/files/restore                              admin：从备份恢复（#1316）
 // - GET    /api/strategies/{id}/files/audit?before_id=&limit=              admin：操作记录游标分页（#1316）
@@ -187,10 +187,10 @@ export const strategiesApi = {
     api.post<StrategyWorkspaceCreateResponse>(
       `/api/strategies/${encodeURIComponent(id)}/files/create`, body,
     ),
-  /** 策略文件工作区：移动 / 重命名（#1315；受保护路径需 confirm:true） */
-  filesMove: (id: string, body: StrategyWorkspaceMoveBody) =>
-    api.post<StrategyWorkspaceMoveResponse>(
-      `/api/strategies/${encodeURIComponent(id)}/files/move`, body,
+  /** 策略文件工作区：同目录重命名（#1380；只改文件名 `name`，受保护路径需 confirm:true） */
+  filesRename: (id: string, body: StrategyWorkspaceRenameBody) =>
+    api.post<StrategyWorkspaceRenameResponse>(
+      `/api/strategies/${encodeURIComponent(id)}/files/rename`, body,
     ),
   /** 策略文件工作区：删除（#1315；受保护 / 破坏性操作需 confirm:true） */
   filesDelete: (id: string, body: StrategyWorkspaceDeleteBody) =>

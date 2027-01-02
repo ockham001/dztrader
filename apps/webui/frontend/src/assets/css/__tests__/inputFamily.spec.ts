@@ -212,7 +212,6 @@ const LOCAL_HOOKS: Record<string, string> = {
 
 /** 豁免结构：不是文本字段，不要求使用共享输入类（按结构豁免，不做 hook 皮肤扫描）。 */
 const EXEMPT_STRUCTURES: Record<string, string> = {
-  'strategy-file-tree__replace-input': '工作区文件树「替换」的视觉隐藏 file input（不是文本字段）',
   'order-ticket__exchange': '下单板交易所静态读数芯片（复用 .ds-input 皮肤，无 input 子节点）',
 }
 

@@ -602,6 +602,13 @@ std::optional<std::string> validate_strategy_relative_path(std::string_view raw_
     return std::string(raw_path);
 }
 
+bool is_valid_strategy_workspace_rename_name(std::string_view name) {
+    if (name.empty() || name.find('/') != std::string_view::npos) {
+        return false;
+    }
+    return validate_strategy_relative_path(name).has_value();
+}
+
 bool strategy_path_has_symlink_component(const std::filesystem::path& base,
                                          const std::string& raw_path) {
     if (raw_path.empty()) {

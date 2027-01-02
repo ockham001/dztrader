@@ -166,6 +166,11 @@ std::filesystem::path strategy_workspace_root(const nlohmann::json& config);
 /// 与 >4096 字节；合法返回原规范化相对串。
 std::optional<std::string> validate_strategy_relative_path(std::string_view raw_path);
 
+/// 工作区重命名新名单段校验（`POST .../files/rename` 的 `name`，契约 rest §2.14 /
+/// ADR 0099 #1380）：非空、不含 `/` 或 `\`、不得 `.` / `..`，遵守每段语法（控制字符、
+/// `< > : " | ? *`、尾随 `.` / 空格、Windows 保留设备名）；合法返回 true。
+bool is_valid_strategy_workspace_rename_name(std::string_view name);
+
 /// 逐段检查 root 下相对路径每一成分（含目标自身）是否符号链接 / 重解析点。
 bool strategy_relative_path_has_symlink_component(const std::filesystem::path& root_norm,
                                                   const std::string& rel_path);
@@ -212,7 +217,7 @@ StrategyWorkspacePathResult resolve_strategy_workspace_path(
     const std::filesystem::path& configs_dir,
     const std::filesystem::path& home_dir);
 
-/// 解析工作区写目标（create / upload / move 的 to，issue #1315）：在校验链（400 invalid_path →
+/// 解析工作区写目标（create / upload / rename 的目标，issue #1315）：在校验链（400 invalid_path →
 /// 符号链接 / containment / 系统数据目录 / 系统配置 403）基础上允许目标不存在，但父目录必须
 /// 存在且为目录（否则 404）；目标已存在时填充 `exists` / `is_directory` / `is_regular`；
 /// 目标为符号链接（含父成分）→ Forbidden；root 自身（raw_path 空）→ Ok + exists=true +

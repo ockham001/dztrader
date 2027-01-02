@@ -10,6 +10,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { ApiError } from '@/api/client'
 import { strategiesApi } from '@/api/strategies'
+import { triggerStrategyFileDownload } from '@/components/strategy/strategyFileDownload'
 import StrategyFileWorkspace from '../StrategyFileWorkspace.vue'
 import type {
   StrategyWorkspaceAuditItem,
@@ -37,7 +38,7 @@ vi.mock('@/api/strategies', () => ({
     filesSaveContent: vi.fn(),
     filesUpload: vi.fn(),
     filesCreate: vi.fn(),
-    filesMove: vi.fn(),
+    filesRename: vi.fn(),
     filesDelete: vi.fn(),
     filesTrash: vi.fn(),
     filesRestore: vi.fn(),
@@ -66,6 +67,10 @@ vi.mock('@/components/strategy/StrategyConfigEditor.vue', () => ({
       + ':data-disabled="String(disabled)" :data-format="format" :aria-label="ariaLabel">'
       + '<pre class="strategy-config-editor-stub__content">{{ modelValue }}</pre></div>',
   },
+}))
+
+vi.mock('@/components/strategy/strategyFileDownload', () => ({
+  triggerStrategyFileDownload: vi.fn(),
 }))
 
 function entry(overrides: Partial<StrategyWorkspaceEntry> = {}): StrategyWorkspaceEntry {
@@ -196,6 +201,34 @@ function visibleEntryNames(w: VueWrapper): string[] {
   return w.findAll('[data-test="strategy-file-entry-name"]').map(el => el.text().trim())
 }
 
+/** 行内「⋯」菜单触发按钮（#1380：唯一 data-test + data-entry-path 便于测试定位） */
+function rowMenuTrigger(w: VueWrapper, path: string) {
+  return w.find(`[data-test="strategy-file-row-more-${path}"][data-entry-path="${path}"]`)
+}
+
+async function openRowMenu(w: VueWrapper, path: string): Promise<void> {
+  const trigger = rowMenuTrigger(w, path)
+  expect(trigger.exists(), `行菜单触发按钮 ${path}`).toBe(true)
+  await trigger.trigger('click')
+  await settle()
+  expect(w.find('[role="menu"]').exists(), `行菜单 ${path}`).toBe(true)
+}
+
+async function clickRowMenuItem(w: VueWrapper, path: string, key: string): Promise<void> {
+  await openRowMenu(w, path)
+  const item = w.find(`[role="menu"] [data-test="more-menu-item-${key}"]`)
+  expect(item.exists(), `行菜单项 ${path}/${key}`).toBe(true)
+  await item.trigger('click')
+  await settle()
+}
+
+async function closeRowMenu(w: VueWrapper): Promise<void> {
+  if (!w.find('[role="menu"]').exists()) return
+  document.body.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+  await settle()
+  expect(w.find('[role="menu"]').exists()).toBe(false)
+}
+
 beforeEach(() => {
   vi.clearAllMocks()
   vi.mocked(strategiesApi.files).mockImplementation(async (_id, opts) => {
@@ -270,7 +303,7 @@ beforeEach(() => {
   vi.mocked(strategiesApi.saveConfig).mockResolvedValue({ ok: true, etag: 'etag-saved' })
   vi.mocked(strategiesApi.filesUpload).mockResolvedValue({ ok: true, replaced: false })
   vi.mocked(strategiesApi.filesCreate).mockResolvedValue({ ok: true, path: '' })
-  vi.mocked(strategiesApi.filesMove).mockResolvedValue({ ok: true, from: '', to: '' })
+  vi.mocked(strategiesApi.filesRename).mockResolvedValue({ ok: true, path: '' })
   vi.mocked(strategiesApi.filesDelete).mockResolvedValue({ ok: true })
   vi.mocked(strategiesApi.filesTrash).mockResolvedValue({ items: [] })
   vi.mocked(strategiesApi.filesRestore).mockResolvedValue({ ok: true, path: '' })
@@ -792,7 +825,7 @@ describe('StrategyFileWorkspace · 状态矩阵、只读边界与静态约束（
   const viewPath = resolve(strategyDir, '..', '..', 'views', 'StrategyView.vue')
   const appPath = resolve(strategyDir, '..', '..', 'App.vue')
 
-  it('只读态 UI：文本无编辑控件、保存禁用；工具栏有新建文件/新建目录/上传，但无删除/移动/替换入口；exe 无编辑器（#1314/#1315）', async () => {
+  it('只读态 UI：文本无编辑控件、保存禁用；无每行「移动」「替换」「删除」独立按钮，行内「⋯」菜单保留但禁用并写明只读原因；exe 无编辑器（#1314/#1315/#1380）', async () => {
     const w = mountWorkspace()
     await settle()
     await w.find('[data-test="strategy-file-tree-file"][data-entry-path="strategy.py"]').trigger('click')
@@ -822,7 +855,7 @@ describe('StrategyFileWorkspace · 状态矩阵、只读边界与静态约束（
     expect(w.find('[data-test="strategy-file-action-new-file"]').text()).toContain('新建文件')
     expect(w.find('[data-test="strategy-file-action-new-dir"]').text()).toContain('新建目录')
     expect(w.find('[data-test="strategy-file-action-upload"]').text()).toContain('上传')
-    // 只读态不渲染删除 / 移动 / 替换入口（含行内替换文件选择器）
+    // 不再渲染每行独立的移动 / 替换 / 删除文字按钮与行内替换 file input
     expect(w.findAll('[data-test="strategy-file-row-delete"]')).toHaveLength(0)
     expect(w.findAll('[data-test="strategy-file-row-move"]')).toHaveLength(0)
     expect(w.findAll('[data-test="strategy-file-row-replace"]')).toHaveLength(0)
@@ -831,6 +864,60 @@ describe('StrategyFileWorkspace · 状态矩阵、只读边界与静态约束（
     for (const forbidden of ['删除', '移动', '替换']) {
       expect(buttonTexts, forbidden).not.toContain(forbidden)
     }
+    // 行内「⋯」菜单在只读态仍保留（每个文件 / 目录 / 符号链接行都有），但重命名 / 删除禁用并写明原因，下载仍可用
+    for (const path of ['docs', 'strategy.py', 'config.json', 'README.md', 'app.log', 'native_exe', 'link']) {
+      expect(rowMenuTrigger(w, path).exists(), path).toBe(true)
+    }
+    const trigger = rowMenuTrigger(w, 'README.md')
+    expect(trigger.attributes('aria-haspopup')).toBe('menu')
+    expect(trigger.attributes('aria-label')).toContain('更多操作')
+    expect(trigger.attributes('aria-label')).toContain('README.md')
+    expect(trigger.attributes('aria-controls')).toBeTruthy()
+    expect(trigger.attributes('data-entry-path')).toBe('README.md')
+    expect(trigger.classes()).toContain('ds-btn')
+    expect(w.find('.strategy-file-tree__menu[data-entry-path="README.md"]').exists()).toBe(true)
+
+    await openRowMenu(w, 'README.md')
+    expect(w.findAll('[role="menu"] [role="menuitem"]').map(el => el.attributes('data-test')))
+      .toEqual(['more-menu-item-rename', 'more-menu-item-download', 'more-menu-item-delete'])
+    const readonlyRename = w.find('[data-test="more-menu-item-rename"]')
+    expect(readonlyRename.attributes('disabled')).toBeDefined()
+    expect(readonlyRename.attributes('aria-disabled')).toBe('true')
+    expect(readonlyRename.attributes('title')).toContain('只读')
+    expect(readonlyRename.attributes('title')).toContain('不能重命名')
+    const readonlyDownload = w.find('[data-test="more-menu-item-download"]')
+    expect(readonlyDownload.attributes('disabled')).toBeUndefined()
+    expect(readonlyDownload.attributes('aria-disabled')).toBeUndefined()
+    const readonlyDelete = w.find('[data-test="more-menu-item-delete"]')
+    expect(readonlyDelete.attributes('disabled')).toBeDefined()
+    expect(readonlyDelete.attributes('aria-disabled')).toBe('true')
+    expect(readonlyDelete.attributes('title')).toContain('只读')
+    expect(readonlyDelete.attributes('title')).toContain('不能删除')
+    expect(readonlyDelete.classes()).toContain('ds-menu__item--danger')
+    // 菜单分隔线（删除项之前）不进入 menuitem 计数
+    expect(w.findAll('[role="menu"] [role="separator"]')).toHaveLength(1)
+
+    // 目录行 = 重命名 / 删除，不提供下载项
+    await openRowMenu(w, 'docs')
+    expect(w.findAll('[role="menu"] [role="menuitem"]').map(el => el.attributes('data-test')))
+      .toEqual(['more-menu-item-rename', 'more-menu-item-delete'])
+    expect(w.find('[data-test="more-menu-item-download"]').exists()).toBe(false)
+    // 符号链接行保留菜单但所有项禁用并写明原因（服务端对 symlink 的访问 / 写操作会 403）
+    await openRowMenu(w, 'link')
+    expect(w.findAll('[role="menu"] [role="menuitem"]')).toHaveLength(3)
+    for (const key of ['rename', 'download', 'delete']) {
+      const item = w.find(`[data-test="more-menu-item-${key}"]`)
+      expect(item.attributes('disabled'), key).toBeDefined()
+      expect(item.attributes('title'), key).toContain('符号链接')
+    }
+    await closeRowMenu(w)
+
+    // 只读态行聚焦按 F2 不打开重命名
+    const readonlyRow = w.find('[data-test="strategy-file-tree-file"][data-entry-path="README.md"]')
+    ;(readonlyRow.element as HTMLElement).focus()
+    await readonlyRow.trigger('keydown', { key: 'F2' })
+    await settle()
+    expect(w.find('[data-test="strategy-file-rename-dialog"]').exists()).toBe(false)
     // #1316：两态都显示「操作记录」「回收站 / 历史」入口（只读态也可查看，恢复由服务端 409 兜底）
     const auditBtn = w.find('[data-test="strategy-file-action-audit"]')
     const trashBtn = w.find('[data-test="strategy-file-action-trash"]')
@@ -940,26 +1027,35 @@ describe('StrategyFileWorkspace · 状态矩阵、只读边界与静态约束（
 
     // #1315 写操作 API 与稳定入口必须落在工作区 / 预览（文件管理 UI 已接线）
     const workspaceSource = readFileSync(join(strategyDir, 'StrategyFileWorkspace.vue'), 'utf8')
-    for (const writeApi of ['filesUpload', 'filesCreate', 'filesMove', 'filesDelete']) {
+    for (const writeApi of ['filesUpload', 'filesCreate', 'filesRename', 'filesDelete', 'filesDownload']) {
       expect(workspaceSource, `工作区应接入 #1315 API ${writeApi}`).toContain(writeApi)
     }
-    for (const label of ['上传', '删除', '移动', '新建', '重命名', '替换']) {
+    expect(workspaceSource, '工作区不得再接入已退役的 filesMove').not.toContain('filesMove')
+    expect(workspaceSource, '工作区不得再提供跨目录移动入口').not.toContain('移动')
+    for (const label of ['上传', '删除', '新建', '重命名', '下载']) {
       expect(workspaceSource, `工作区应包含文件管理文案「${label}」`).toContain(label)
     }
     for (const selector of [
       'strategy-file-action-new-file',
       'strategy-file-action-new-dir',
       'strategy-file-action-upload',
-      'strategy-file-row-move',
-      'strategy-file-row-delete',
-      'strategy-file-row-replace',
+      'strategy-file-row-more',
+      'strategy-file-rename-dialog',
+      'strategy-file-rename-input',
+      'strategy-file-rename-submit',
+      'strategy-file-rename-cancel',
+      'strategy-file-rename-location',
       'strategy-file-confirm-dialog',
       'strategy-file-confirm-ok',
       'strategy-file-confirm-cancel',
       'strategy-file-confirm-message',
       'strategy-file-operation-error',
+      'MoreMenu',
     ]) {
       expect(workspaceSource, `工作区应包含稳定入口 ${selector}`).toContain(selector)
+    }
+    for (const retired of ['strategy-file-tree__op', 'strategy-file-row-move', 'strategy-file-row-replace', 'replace-input']) {
+      expect(workspaceSource, `工作区应移除退役类 / 入口 ${retired}`).not.toContain(retired)
     }
     const previewWriteSource = readFileSync(join(strategyDir, 'StrategyFilePreview.vue'), 'utf8')
     expect(previewWriteSource).toContain('confirmation_required')
@@ -1320,10 +1416,6 @@ describe('StrategyFileWorkspace · 文件管理（#1315，契约 rest §2.14 / �
     return w.find(`[data-test="${testId}"]`).trigger('click')
   }
 
-  function clickRowOp(w: VueWrapper, testId: string, path: string): Promise<void> {
-    return w.find(`[data-test="${testId}"][data-entry-path="${path}"]`).trigger('click')
-  }
-
   async function openCreateDialog(w: VueWrapper, action: 'new-file' | 'new-dir'): Promise<void> {
     await clickTest(w, `strategy-file-action-${action}`)
     await settle()
@@ -1467,20 +1559,35 @@ describe('StrategyFileWorkspace · 文件管理（#1315，契约 rest §2.14 / �
     expect(strategiesApi.files).toHaveBeenCalledTimes(1)
   })
 
-  it('可写态行操作矩阵：文件行有移动/删除/替换，目录行有移动/删除无替换；文本仍进编辑器、入口 exe 不进', async () => {
+  it('可写态行菜单矩阵：文件行 = 重命名 / 下载 / 删除，目录行 = 重命名 / 删除（无下载）；无独立移动 / 替换按钮；文本仍进编辑器、入口 exe 不进', async () => {
     installTreeState('writable')
     const w = mountWorkspace()
     await settle()
+    // 无独立移动 / 替换 / 每行删除文字按钮，也无行内替换 file input
+    expect(w.findAll('[data-test="strategy-file-row-move"]')).toHaveLength(0)
+    expect(w.findAll('[data-test="strategy-file-row-replace"]')).toHaveLength(0)
+    expect(w.findAll('[data-test="strategy-file-replace-input"]')).toHaveLength(0)
+    expect(w.findAll('[data-test="strategy-file-row-delete"]')).toHaveLength(0)
+
     for (const path of ['strategy.py', 'config.json', 'README.md', 'app.log', 'native_exe']) {
-      expect(w.find(`[data-test="strategy-file-row-move"][data-entry-path="${path}"]`).exists(), path).toBe(true)
-      expect(w.find(`[data-test="strategy-file-row-delete"][data-entry-path="${path}"]`).exists(), path).toBe(true)
-      expect(w.find(`[data-test="strategy-file-row-replace"][data-entry-path="${path}"]`).exists(), path).toBe(true)
-      expect(w.find(`[data-test="strategy-file-replace-input"][data-entry-path="${path}"]`).exists(), path).toBe(true)
+      await openRowMenu(w, path)
+      expect(w.findAll('[role="menu"] [role="menuitem"]').map(el => el.attributes('data-test')), path)
+        .toEqual(['more-menu-item-rename', 'more-menu-item-download', 'more-menu-item-delete'])
+      for (const key of ['rename', 'download', 'delete']) {
+        expect(w.find(`[data-test="more-menu-item-${key}"]`).attributes('disabled'), `${path}/${key}`)
+          .toBeUndefined()
+      }
+      expect(w.find('[data-test="more-menu-item-delete"]').classes()).toContain('ds-menu__item--danger')
+      expect(w.find('[data-test="more-menu-item-delete"]').attributes('title')).toContain(path)
     }
-    expect(w.find('[data-test="strategy-file-row-move"][data-entry-path="docs"]').exists()).toBe(true)
-    expect(w.find('[data-test="strategy-file-row-delete"][data-entry-path="docs"]').exists()).toBe(true)
-    expect(w.find('[data-test="strategy-file-row-replace"][data-entry-path="docs"]').exists()).toBe(false)
-    expect(w.find('[data-test="strategy-file-replace-input"][data-entry-path="docs"]').exists()).toBe(false)
+    // 目录行 = 重命名 / 删除，不提供下载项
+    await openRowMenu(w, 'docs')
+    expect(w.findAll('[role="menu"] [role="menuitem"]').map(el => el.attributes('data-test')))
+      .toEqual(['more-menu-item-rename', 'more-menu-item-delete'])
+    expect(w.find('[data-test="more-menu-item-download"]').exists()).toBe(false)
+    expect(w.find('[data-test="more-menu-item-rename"]').attributes('disabled')).toBeUndefined()
+    expect(w.find('[data-test="more-menu-item-delete"]').attributes('disabled')).toBeUndefined()
+    await closeRowMenu(w)
 
     // 文本文件在可写态（服务端 editable=true）仍打开编辑器
     vi.mocked(strategiesApi.filesStat).mockResolvedValueOnce(makeStat({
@@ -1576,38 +1683,19 @@ describe('StrategyFileWorkspace · 文件管理（#1315，契约 rest §2.14 / �
     expect(w.find('[data-test="strategy-file-upload-dialog"]').exists()).toBe(false)
   })
 
-  it('可写态行内上传替换入口 exe：强确认（保留权限位 / 失败旧文件保持原样），取消不提交，确认后 filesUpload(confirm=true)', async () => {
+  it('可写态上传覆盖日志 / 已登记 / 普通文件同样需先确认，确认后带 confirm=true（每行「替换」按钮已移除）', async () => {
     installTreeState('writable')
     const w = mountWorkspace()
     await settle()
-    const file = new File(['new exe'], 'native_exe')
-    await chooseFile(w, 'strategy-file-replace-input', file, 'native_exe')
-    expect(strategiesApi.filesUpload).not.toHaveBeenCalled()
-    expect(confirmDialog(w).exists()).toBe(true)
-    expect(w.find('[data-test="strategy-file-confirm-message"]').text())
-      .toContain('将替换入口可执行文件并保留其权限位，失败时旧文件保持原样')
-    await clickTest(w, 'strategy-file-confirm-cancel')
-    await settle()
-    expect(strategiesApi.filesUpload).not.toHaveBeenCalled()
-    expect(confirmDialog(w).exists()).toBe(false)
-
-    const file2 = new File(['new exe 2'], 'native_exe')
-    await chooseFile(w, 'strategy-file-replace-input', file2, 'native_exe')
-    vi.mocked(strategiesApi.filesUpload).mockResolvedValueOnce({ ok: true, replaced: true, etag: 'etag-exe-3' })
-    await clickTest(w, 'strategy-file-confirm-ok')
-    await settle()
-    expect(strategiesApi.filesUpload).toHaveBeenCalledWith('stg_alpha', 'native_exe', file2, true)
-    expect(strategiesApi.files).toHaveBeenCalledTimes(2)
-    expect(confirmDialog(w).exists()).toBe(false)
-    expect(operationError(w).exists()).toBe(false)
-  })
-
-  it('可写态行内上传替换日志 / 已登记 / 普通文件同样需强确认，确认后带 confirm=true', async () => {
-    installTreeState('writable')
-    const w = mountWorkspace()
-    await settle()
+    const uploadWith = async (file: File): Promise<void> => {
+      await clickTest(w, 'strategy-file-action-upload')
+      await settle()
+      await chooseFile(w, 'strategy-file-upload-input', file)
+      await clickTest(w, 'strategy-file-upload-submit')
+      await settle()
+    }
     const logFile = new File(['log'], 'app.log')
-    await chooseFile(w, 'strategy-file-replace-input', logFile, 'app.log')
+    await uploadWith(logFile)
     expect(strategiesApi.filesUpload).not.toHaveBeenCalled()
     expect(confirmDialog(w).exists()).toBe(true)
     expect(w.find('[data-test="strategy-file-confirm-message"]').text()).toContain('日志')
@@ -1616,17 +1704,23 @@ describe('StrategyFileWorkspace · 文件管理（#1315，契约 rest §2.14 / �
     await settle()
     expect(strategiesApi.filesUpload).toHaveBeenCalledWith('stg_alpha', 'app.log', logFile, true)
     expect(strategiesApi.files).toHaveBeenCalledTimes(2)
+    expect(w.find('[data-test="strategy-file-upload-dialog"]').exists()).toBe(false)
 
     const configFile = new File(['{}'], 'config.json')
-    await chooseFile(w, 'strategy-file-replace-input', configFile, 'config.json')
+    await uploadWith(configFile)
+    expect(strategiesApi.filesUpload).toHaveBeenCalledTimes(1)
     expect(confirmDialog(w).exists()).toBe(true)
     expect(w.find('[data-test="strategy-file-confirm-message"]').text()).toContain('已登记')
     await clickTest(w, 'strategy-file-confirm-cancel')
     await settle()
     expect(strategiesApi.filesUpload).toHaveBeenCalledTimes(1)
+    expect(w.find('[data-test="strategy-file-upload-dialog"]').exists()).toBe(true)
+    await clickTest(w, 'strategy-file-upload-cancel')
+    await settle()
 
     const plainFile = new File(['readme'], 'README.md')
-    await chooseFile(w, 'strategy-file-replace-input', plainFile, 'README.md')
+    await uploadWith(plainFile)
+    expect(strategiesApi.filesUpload).toHaveBeenCalledTimes(1)
     expect(confirmDialog(w).exists()).toBe(true)
     expect(w.find('[data-test="strategy-file-confirm-message"]').text()).toContain('README.md')
     vi.mocked(strategiesApi.filesUpload).mockResolvedValueOnce({ ok: true, replaced: true })
@@ -1636,13 +1730,12 @@ describe('StrategyFileWorkspace · 文件管理（#1315，契约 rest §2.14 / �
     expect(strategiesApi.files).toHaveBeenCalledTimes(3)
   })
 
-  it('可写态删除前强确认：exe / 日志 / 已登记文件 / 目录给出具体后果，取消不删除', async () => {
+  it('行菜单删除先确认并说明进回收站、可恢复；exe / 日志 / 已登记文件 / 目录保留具体后果，取消不删除', async () => {
     installTreeState('writable')
     const w = mountWorkspace()
     await settle()
     const expectMessage = async (path: string, parts: string[]): Promise<void> => {
-      await clickRowOp(w, 'strategy-file-row-delete', path)
-      await settle()
+      await clickRowMenuItem(w, path, 'delete')
       const dialog = confirmDialog(w)
       expect(dialog.exists(), path).toBe(true)
       expect(dialog.attributes('role'), path).toBe('dialog')
@@ -1657,22 +1750,22 @@ describe('StrategyFileWorkspace · 文件管理（#1315，契约 rest §2.14 / �
       expect(confirmDialog(w).exists(), path).toBe(false)
       expect(strategiesApi.filesDelete, path).not.toHaveBeenCalled()
     }
-    await expectMessage('native_exe', ['入口可执行文件', '不可撤销'])
-    await expectMessage('app.log', ['日志', '不可撤销'])
-    await expectMessage('config.json', ['已登记', '不可撤销'])
-    await expectMessage('docs', ['递归删除', '不可撤销'])
-    await expectMessage('README.md', ['README.md', '不可撤销'])
+    await expectMessage('native_exe', ['入口可执行文件', '回收站', '可恢复'])
+    await expectMessage('app.log', ['日志', '回收站', '可恢复'])
+    await expectMessage('config.json', ['已登记', '回收站', '可恢复'])
+    await expectMessage('docs', ['递归删除', '回收站', '可恢复'])
+    await expectMessage('README.md', ['README.md', '回收站', '可恢复'])
   })
 
-  it('删除确认：filesDelete 带 confirm=true；成功后 reload 并关闭精确与目录前缀受影响标签', async () => {
+  it('删除确认：受保护目标带 confirm=true、普通目标不带；成功后 reload 并关闭精确与目录前缀受影响标签', async () => {
     installTreeState('writable')
     const w = mountWorkspace()
     await settle()
     await w.find('[data-test="strategy-file-tree-file"][data-entry-path="native_exe"]').trigger('click')
     await settle()
     expect(w.find('[data-test="strategy-file-tab"][data-tab-key="path:native_exe"]').exists()).toBe(true)
-    await clickRowOp(w, 'strategy-file-row-delete', 'native_exe')
-    await settle()
+    await clickRowMenuItem(w, 'native_exe', 'delete')
+    expect(confirmDialog(w).exists()).toBe(true)
     await clickTest(w, 'strategy-file-confirm-ok')
     await settle()
     expect(strategiesApi.filesDelete).toHaveBeenCalledWith('stg_alpha', { path: 'native_exe', confirm: true })
@@ -1686,11 +1779,11 @@ describe('StrategyFileWorkspace · 文件管理（#1315，契约 rest §2.14 / �
     await w.find('[data-test="strategy-file-tree-file"][data-entry-path="docs/guide.md"]').trigger('click')
     await settle()
     expect(w.find('[data-test="strategy-file-tab"][data-tab-key="path:docs/guide.md"]').exists()).toBe(true)
-    await clickRowOp(w, 'strategy-file-row-delete', 'docs')
-    await settle()
+    await clickRowMenuItem(w, 'docs', 'delete')
+    expect(confirmDialog(w).exists()).toBe(true)
     await clickTest(w, 'strategy-file-confirm-ok')
     await settle()
-    expect(strategiesApi.filesDelete).toHaveBeenLastCalledWith('stg_alpha', { path: 'docs', confirm: true })
+    expect(strategiesApi.filesDelete).toHaveBeenLastCalledWith('stg_alpha', { path: 'docs' })
     expect(w.find('[data-test="strategy-file-tab"][data-tab-key="path:docs/guide.md"]').exists()).toBe(false)
     expect(w.findAll('[data-test="strategy-file-tab"]')).toHaveLength(0)
   })
@@ -1700,13 +1793,14 @@ describe('StrategyFileWorkspace · 文件管理（#1315，契约 rest §2.14 / �
     const w = mountWorkspace()
     await settle()
     const before = visibleEntryNames(w)
-    await clickRowOp(w, 'strategy-file-row-delete', 'README.md')
-    await settle()
+    await clickRowMenuItem(w, 'README.md', 'delete')
+    expect(confirmDialog(w).exists()).toBe(true)
     vi.mocked(strategiesApi.filesDelete).mockRejectedValueOnce(
       new ApiError(409, { error: 'file busy', code: 'file_busy' }),
     )
     await clickTest(w, 'strategy-file-confirm-ok')
     await settle()
+    expect(strategiesApi.filesDelete).toHaveBeenCalledWith('stg_alpha', { path: 'README.md' })
     const error = operationError(w)
     expect(error.exists()).toBe(true)
     expect(error.text()).toContain('文件正被其他操作占用')
@@ -1716,196 +1810,262 @@ describe('StrategyFileWorkspace · 文件管理（#1315，契约 rest §2.14 / �
     expect(confirmDialog(w).exists()).toBe(false)
   })
 
-  it('可写态移动/重命名普通文件：目标默认当前路径、无 confirm 直接调用；成功后 reload 并关闭旧路径标签', async () => {
+  it('删除未在本地识别的受保护目标：服务端 409 confirmation_required 弹强确认并带 confirm:true 重试', async () => {
     installTreeState('writable')
     const w = mountWorkspace()
     await settle()
-    await clickRowOp(w, 'strategy-file-row-move', 'README.md')
+    await clickRowMenuItem(w, 'README.md', 'delete')
+    expect(confirmDialog(w).exists()).toBe(true)
+    expect(w.find('[data-test="strategy-file-confirm-message"]').text()).toContain('回收站')
+    vi.mocked(strategiesApi.filesDelete).mockRejectedValueOnce(
+      new ApiError(409, { error: 'confirmation required', code: 'confirmation_required' }),
+    )
+    await clickTest(w, 'strategy-file-confirm-ok')
     await settle()
-    const dialog = w.find('[data-test="strategy-file-move-dialog"]')
+    expect(strategiesApi.filesDelete).toHaveBeenCalledTimes(1)
+    expect(strategiesApi.filesDelete).toHaveBeenNthCalledWith(1, 'stg_alpha', { path: 'README.md' })
+    expect(confirmDialog(w).exists()).toBe(true)
+    expect(w.find('[data-test="strategy-file-confirm-message"]').text()).toContain('受保护')
+    vi.mocked(strategiesApi.filesDelete).mockResolvedValueOnce({ ok: true })
+    await clickTest(w, 'strategy-file-confirm-ok')
+    await settle()
+    expect(strategiesApi.filesDelete).toHaveBeenCalledTimes(2)
+    expect(strategiesApi.filesDelete).toHaveBeenNthCalledWith(2, 'stg_alpha', {
+      path: 'README.md',
+      confirm: true,
+    })
+    expect(strategiesApi.files).toHaveBeenCalledTimes(2)
+    expect(confirmDialog(w).exists()).toBe(false)
+    expect(operationError(w).exists()).toBe(false)
+  })
+
+  it('可写态重命名普通文件：对话框只含文件名输入（默认当前 basename、显示只读当前路径），本地空/分隔符/./.. 校验；成功后 reload 并关闭旧路径标签', async () => {
+    installTreeState('writable')
+    const w = mountWorkspace()
+    await settle()
+    await clickRowMenuItem(w, 'README.md', 'rename')
+    const dialog = w.find('[data-test="strategy-file-rename-dialog"]')
     expect(dialog.exists()).toBe(true)
     expect(dialog.attributes('role')).toBe('dialog')
     expect(dialog.attributes('aria-modal')).toBe('true')
-    expect(dialog.attributes('aria-labelledby')).toBe('strategy-file-move-title')
-    expect(w.find('#strategy-file-move-title').exists()).toBe(true)
-    expect(inputValue(w, 'strategy-file-move-target')).toBe('README.md')
-    await clickTest(w, 'strategy-file-move-cancel')
+    expect(dialog.attributes('aria-labelledby')).toBe('strategy-file-rename-title')
+    expect(w.find('#strategy-file-rename-title').exists()).toBe(true)
+    expect(w.find('[data-test="strategy-file-rename-title"]').text()).toContain('重命名')
+    // 只改文件名：对话框内只有一个输入框（无目录输入），当前路径只读展示
+    expect(dialog.findAll('input')).toHaveLength(1)
+    expect(inputValue(w, 'strategy-file-rename-input')).toBe('README.md')
+    expect(w.find('[data-test="strategy-file-rename-location"]').text()).toContain('README.md')
+    expect(w.find('[data-test="strategy-file-rename-location"]').text()).toContain('同目录')
+
+    const input = w.find('[data-test="strategy-file-rename-input"]')
+    const invalid: Array<[string, string]> = [
+      ['', '请输入文件名'],
+      ['dir/README.md', '目录分隔符'],
+      ['dir\\README.md', '目录分隔符'],
+      ['.', '文件名不能为'],
+      ['..', '文件名不能为'],
+    ]
+    for (const [bad, expected] of invalid) {
+      await input.setValue(bad)
+      await clickTest(w, 'strategy-file-rename-submit')
+      await settle()
+      expect(operationError(w).exists(), bad).toBe(true)
+      expect(operationError(w).text(), bad).toContain(expected)
+      expect(strategiesApi.filesRename, bad).not.toHaveBeenCalled()
+      expect(w.find('[data-test="strategy-file-rename-dialog"]').exists(), bad).toBe(true)
+    }
+    await clickTest(w, 'strategy-file-rename-cancel')
     await settle()
-    expect(w.find('[data-test="strategy-file-move-dialog"]').exists()).toBe(false)
-    expect(strategiesApi.filesMove).not.toHaveBeenCalled()
+    expect(w.find('[data-test="strategy-file-rename-dialog"]').exists()).toBe(false)
+    expect(strategiesApi.filesRename).not.toHaveBeenCalled()
 
     await w.find('[data-test="strategy-file-tree-file"][data-entry-path="README.md"]').trigger('click')
     await settle()
     expect(w.find('[data-test="strategy-file-tab"][data-tab-key="path:README.md"]').exists()).toBe(true)
-    await clickRowOp(w, 'strategy-file-row-move', 'README.md')
+    await clickRowMenuItem(w, 'README.md', 'rename')
+    await w.find('[data-test="strategy-file-rename-input"]').setValue('README_v2.md')
+    vi.mocked(strategiesApi.filesRename).mockResolvedValueOnce({ ok: true, path: 'README_v2.md' })
+    await clickTest(w, 'strategy-file-rename-submit')
     await settle()
-    await w.find('[data-test="strategy-file-move-target"]').setValue('README_v2.md')
-    vi.mocked(strategiesApi.filesMove).mockResolvedValueOnce({
-      ok: true, from: 'README.md', to: 'README_v2.md',
-    })
-    await clickTest(w, 'strategy-file-move-submit')
-    await settle()
-    expect(strategiesApi.filesMove).toHaveBeenCalledTimes(1)
-    expect(strategiesApi.filesMove).toHaveBeenCalledWith('stg_alpha', {
-      from: 'README.md',
-      to: 'README_v2.md',
+    expect(strategiesApi.filesRename).toHaveBeenCalledTimes(1)
+    expect(strategiesApi.filesRename).toHaveBeenCalledWith('stg_alpha', {
+      path: 'README.md',
+      name: 'README_v2.md',
     })
     expect(strategiesApi.files).toHaveBeenCalledTimes(2)
-    expect(w.find('[data-test="strategy-file-move-dialog"]').exists()).toBe(false)
+    expect(w.find('[data-test="strategy-file-rename-dialog"]').exists()).toBe(false)
     expect(w.find('[data-test="strategy-file-tab"][data-tab-key="path:README.md"]').exists()).toBe(false)
     expect(operationError(w).exists()).toBe(false)
-
-    // 跨目录移动同样是普通文件：直接调用且不带 confirm
-    await clickRowOp(w, 'strategy-file-row-move', 'README.md')
-    await settle()
-    await w.find('[data-test="strategy-file-move-target"]').setValue('docs/README.md')
-    vi.mocked(strategiesApi.filesMove).mockResolvedValueOnce({
-      ok: true, from: 'README.md', to: 'docs/README.md',
-    })
-    await clickTest(w, 'strategy-file-move-submit')
-    await settle()
-    expect(strategiesApi.filesMove).toHaveBeenLastCalledWith('stg_alpha', {
-      from: 'README.md',
-      to: 'docs/README.md',
-    })
-    expect(confirmDialog(w).exists()).toBe(false)
   })
 
-  it('移动受保护源先强确认；未在本地识别的受保护目标（自定义 logs_dir 名）由服务端 409 确认流程处理', async () => {
+  it('可写态重命名目录：同目录生效、成功后 reload 并关闭旧目录前缀下的标签', async () => {
+    installTreeState('writable')
+    const w = mountWorkspace()
+    await settle()
+    await w.find('[data-test="strategy-file-tree-dir"][data-entry-path="docs"]').trigger('click')
+    await settle()
+    await w.find('[data-test="strategy-file-tree-file"][data-entry-path="docs/guide.md"]').trigger('click')
+    await settle()
+    expect(w.find('[data-test="strategy-file-tab"][data-tab-key="path:docs/guide.md"]').exists()).toBe(true)
+    await clickRowMenuItem(w, 'docs', 'rename')
+    expect(inputValue(w, 'strategy-file-rename-input')).toBe('docs')
+    await w.find('[data-test="strategy-file-rename-input"]').setValue('docs2')
+    vi.mocked(strategiesApi.filesRename).mockResolvedValueOnce({ ok: true, path: 'docs2' })
+    await clickTest(w, 'strategy-file-rename-submit')
+    await settle()
+    expect(strategiesApi.filesRename).toHaveBeenCalledWith('stg_alpha', { path: 'docs', name: 'docs2' })
+    expect(w.find('[data-test="strategy-file-rename-dialog"]').exists()).toBe(false)
+    expect(w.find('[data-test="strategy-file-tab"][data-tab-key="path:docs/guide.md"]').exists()).toBe(false)
+    const rootCalls = vi.mocked(strategiesApi.files).mock.calls.filter(call => (call[1]?.path ?? '') === '')
+    expect(rootCalls.length).toBe(2)
+  })
+
+  it('重命名受保护源先强确认；未在本地识别的受保护目标由服务端 409 确认流程处理', async () => {
     installTreeState('writable')
     const w = mountWorkspace()
     await settle()
     // 入口 exe 源
-    await clickRowOp(w, 'strategy-file-row-move', 'native_exe')
-    await settle()
-    await w.find('[data-test="strategy-file-move-target"]').setValue('native_exe.bak')
-    await clickTest(w, 'strategy-file-move-submit')
+    await clickRowMenuItem(w, 'native_exe', 'rename')
+    await w.find('[data-test="strategy-file-rename-input"]').setValue('native_exe.bak')
+    await clickTest(w, 'strategy-file-rename-submit')
     await settle()
     expect(confirmDialog(w).exists()).toBe(true)
-    expect(strategiesApi.filesMove).not.toHaveBeenCalled()
+    expect(strategiesApi.filesRename).not.toHaveBeenCalled()
     let message = w.find('[data-test="strategy-file-confirm-message"]').text()
     expect(message).toContain('入口可执行文件')
     expect(message).toContain('权限')
     await clickTest(w, 'strategy-file-confirm-cancel')
     await settle()
     expect(confirmDialog(w).exists()).toBe(false)
-    expect(strategiesApi.filesMove).not.toHaveBeenCalled()
-    expect(w.find('[data-test="strategy-file-move-dialog"]').exists()).toBe(true)
+    expect(strategiesApi.filesRename).not.toHaveBeenCalled()
+    expect(w.find('[data-test="strategy-file-rename-dialog"]').exists()).toBe(true)
 
-    await clickTest(w, 'strategy-file-move-submit')
+    await clickTest(w, 'strategy-file-rename-submit')
     await settle()
-    vi.mocked(strategiesApi.filesMove).mockResolvedValueOnce({
-      ok: true, from: 'native_exe', to: 'native_exe.bak',
+    vi.mocked(strategiesApi.filesRename).mockResolvedValueOnce({
+      ok: true, path: 'native_exe.bak',
     })
     await clickTest(w, 'strategy-file-confirm-ok')
     await settle()
-    expect(strategiesApi.filesMove).toHaveBeenCalledWith('stg_alpha', {
-      from: 'native_exe',
-      to: 'native_exe.bak',
+    expect(strategiesApi.filesRename).toHaveBeenCalledWith('stg_alpha', {
+      path: 'native_exe',
+      name: 'native_exe.bak',
       confirm: true,
     })
     expect(strategiesApi.files).toHaveBeenCalledTimes(2)
-    expect(w.find('[data-test="strategy-file-move-dialog"]').exists()).toBe(false)
+    expect(w.find('[data-test="strategy-file-rename-dialog"]').exists()).toBe(false)
 
     // 已登记源
-    await clickRowOp(w, 'strategy-file-row-move', 'config.json')
-    await settle()
-    await w.find('[data-test="strategy-file-move-target"]').setValue('config_new.json')
-    await clickTest(w, 'strategy-file-move-submit')
+    await clickRowMenuItem(w, 'config.json', 'rename')
+    await w.find('[data-test="strategy-file-rename-input"]').setValue('config_new.json')
+    await clickTest(w, 'strategy-file-rename-submit')
     await settle()
     expect(confirmDialog(w).exists()).toBe(true)
     expect(w.find('[data-test="strategy-file-confirm-message"]').text()).toContain('已登记')
     await clickTest(w, 'strategy-file-confirm-cancel')
     await settle()
-    await clickTest(w, 'strategy-file-move-cancel')
+    await clickTest(w, 'strategy-file-rename-cancel')
     await settle()
 
-    // 自定义 logs_dir 名（不硬编码 logs）：首次提交不带 confirm，服务端 409 后强确认并带 confirm 重试
-    await clickRowOp(w, 'strategy-file-row-move', 'README.md')
-    await settle()
-    await w.find('[data-test="strategy-file-move-target"]').setValue('custom-log-dir/README.md')
-    vi.mocked(strategiesApi.filesMove).mockRejectedValueOnce(
+    // 未本地识别的受保护目标（.log 规则）：首次提交不带 confirm，服务端 409 后强确认并带 confirm 重试
+    await clickRowMenuItem(w, 'README.md', 'rename')
+    await w.find('[data-test="strategy-file-rename-input"]').setValue('custom.log')
+    vi.mocked(strategiesApi.filesRename).mockRejectedValueOnce(
       new ApiError(409, { error: 'confirmation required', code: 'confirmation_required' }),
     )
-    await clickTest(w, 'strategy-file-move-submit')
+    await clickTest(w, 'strategy-file-rename-submit')
     await settle()
-    expect(strategiesApi.filesMove).toHaveBeenCalledTimes(2)
-    expect(strategiesApi.filesMove).toHaveBeenNthCalledWith(2, 'stg_alpha', {
-      from: 'README.md',
-      to: 'custom-log-dir/README.md',
+    expect(strategiesApi.filesRename).toHaveBeenCalledTimes(2)
+    expect(strategiesApi.filesRename).toHaveBeenNthCalledWith(2, 'stg_alpha', {
+      path: 'README.md',
+      name: 'custom.log',
     })
     expect(confirmDialog(w).exists()).toBe(true)
     message = w.find('[data-test="strategy-file-confirm-message"]').text()
     expect(message).toContain('受保护')
-    expect(strategiesApi.files).toHaveBeenCalledTimes(2)
-    vi.mocked(strategiesApi.filesMove).mockResolvedValueOnce({
-      ok: true, from: 'README.md', to: 'custom-log-dir/README.md',
+    vi.mocked(strategiesApi.filesRename).mockResolvedValueOnce({
+      ok: true, path: 'custom.log',
     })
     await clickTest(w, 'strategy-file-confirm-ok')
     await settle()
-    expect(strategiesApi.filesMove).toHaveBeenCalledTimes(3)
-    expect(strategiesApi.filesMove).toHaveBeenNthCalledWith(3, 'stg_alpha', {
-      from: 'README.md',
-      to: 'custom-log-dir/README.md',
+    expect(strategiesApi.filesRename).toHaveBeenCalledTimes(3)
+    expect(strategiesApi.filesRename).toHaveBeenNthCalledWith(3, 'stg_alpha', {
+      path: 'README.md',
+      name: 'custom.log',
       confirm: true,
     })
     expect(strategiesApi.files).toHaveBeenCalledTimes(3)
-    expect(w.find('[data-test="strategy-file-move-dialog"]').exists()).toBe(false)
+    expect(w.find('[data-test="strategy-file-rename-dialog"]').exists()).toBe(false)
     expect(confirmDialog(w).exists()).toBe(false)
   })
 
-  it('移动服务端 409 confirmation_required：弹强确认并带 confirm 重试，成功后 reload', async () => {
+  it('重命名服务端 409 confirmation_required：弹强确认并带 confirm 重试，取消保留重命名对话框，成功后 reload', async () => {
     installTreeState('writable')
     const w = mountWorkspace()
     await settle()
-    await clickRowOp(w, 'strategy-file-row-move', 'README.md')
-    await settle()
-    await w.find('[data-test="strategy-file-move-target"]').setValue('docs/README.md')
-    vi.mocked(strategiesApi.filesMove).mockRejectedValueOnce(
+    await clickRowMenuItem(w, 'README.md', 'rename')
+    await w.find('[data-test="strategy-file-rename-input"]').setValue('notes.md')
+    vi.mocked(strategiesApi.filesRename).mockRejectedValueOnce(
       new ApiError(409, { error: 'confirmation required', code: 'confirmation_required' }),
     )
-    await clickTest(w, 'strategy-file-move-submit')
+    await clickTest(w, 'strategy-file-rename-submit')
     await settle()
-    expect(strategiesApi.filesMove).toHaveBeenCalledTimes(1)
-    expect(strategiesApi.filesMove).toHaveBeenNthCalledWith(1, 'stg_alpha', {
-      from: 'README.md',
-      to: 'docs/README.md',
+    expect(strategiesApi.filesRename).toHaveBeenCalledTimes(1)
+    expect(strategiesApi.filesRename).toHaveBeenNthCalledWith(1, 'stg_alpha', {
+      path: 'README.md',
+      name: 'notes.md',
     })
     expect(confirmDialog(w).exists()).toBe(true)
     expect(w.find('[data-test="strategy-file-confirm-message"]').text()).toContain('受保护')
-    vi.mocked(strategiesApi.filesMove).mockResolvedValueOnce({
-      ok: true, from: 'README.md', to: 'docs/README.md',
+    expect(w.find('[data-test="strategy-file-rename-dialog"]').exists()).toBe(false)
+    await clickTest(w, 'strategy-file-confirm-cancel')
+    await settle()
+    expect(confirmDialog(w).exists()).toBe(false)
+    expect(w.find('[data-test="strategy-file-rename-dialog"]').exists()).toBe(true)
+    expect(inputValue(w, 'strategy-file-rename-input')).toBe('notes.md')
+    expect(strategiesApi.files).toHaveBeenCalledTimes(1)
+
+    vi.mocked(strategiesApi.filesRename).mockRejectedValueOnce(
+      new ApiError(409, { error: 'confirmation required', code: 'confirmation_required' }),
+    )
+    await clickTest(w, 'strategy-file-rename-submit')
+    await settle()
+    expect(strategiesApi.filesRename).toHaveBeenCalledTimes(2)
+    expect(strategiesApi.filesRename).toHaveBeenNthCalledWith(2, 'stg_alpha', {
+      path: 'README.md',
+      name: 'notes.md',
     })
+    expect(confirmDialog(w).exists()).toBe(true)
+    vi.mocked(strategiesApi.filesRename).mockResolvedValueOnce({ ok: true, path: 'notes.md' })
     await clickTest(w, 'strategy-file-confirm-ok')
     await settle()
-    expect(strategiesApi.filesMove).toHaveBeenCalledTimes(2)
-    expect(strategiesApi.filesMove).toHaveBeenNthCalledWith(2, 'stg_alpha', {
-      from: 'README.md',
-      to: 'docs/README.md',
+    expect(strategiesApi.filesRename).toHaveBeenCalledTimes(3)
+    expect(strategiesApi.filesRename).toHaveBeenNthCalledWith(3, 'stg_alpha', {
+      path: 'README.md',
+      name: 'notes.md',
       confirm: true,
     })
     expect(strategiesApi.files).toHaveBeenCalledTimes(2)
     expect(confirmDialog(w).exists()).toBe(false)
-    expect(w.find('[data-test="strategy-file-move-dialog"]').exists()).toBe(false)
+    expect(w.find('[data-test="strategy-file-rename-dialog"]').exists()).toBe(false)
     expect(operationError(w).exists()).toBe(false)
   })
 
-  it('移动失败：409 file_exists 显示可读错误、树不变、不 reload', async () => {
+  it('重命名失败：409 file_exists 显示可读错误、树不变、不 reload、对话框保留', async () => {
     installTreeState('writable')
     const w = mountWorkspace()
     await settle()
     const before = visibleEntryNames(w)
-    await clickRowOp(w, 'strategy-file-row-move', 'README.md')
-    await settle()
-    await w.find('[data-test="strategy-file-move-target"]').setValue('strategy.py')
-    vi.mocked(strategiesApi.filesMove).mockRejectedValueOnce(
+    await clickRowMenuItem(w, 'README.md', 'rename')
+    await w.find('[data-test="strategy-file-rename-input"]').setValue('strategy.py')
+    vi.mocked(strategiesApi.filesRename).mockRejectedValueOnce(
       new ApiError(409, { error: 'file exists', code: 'file_exists' }),
     )
-    await clickTest(w, 'strategy-file-move-submit')
+    await clickTest(w, 'strategy-file-rename-submit')
     await settle()
-    expect(strategiesApi.filesMove).toHaveBeenCalledWith('stg_alpha', {
-      from: 'README.md',
-      to: 'strategy.py',
+    expect(strategiesApi.filesRename).toHaveBeenCalledWith('stg_alpha', {
+      path: 'README.md',
+      name: 'strategy.py',
     })
     expect(confirmDialog(w).exists()).toBe(false)
     const error = operationError(w)
@@ -1914,19 +2074,98 @@ describe('StrategyFileWorkspace · 文件管理（#1315，契约 rest §2.14 / �
     expect(error.text()).not.toContain('file_exists')
     expect(visibleEntryNames(w)).toEqual(before)
     expect(strategiesApi.files).toHaveBeenCalledTimes(1)
-    expect(w.find('[data-test="strategy-file-move-dialog"]').exists()).toBe(true)
+    expect(w.find('[data-test="strategy-file-rename-dialog"]').exists()).toBe(true)
   })
 
-  it('强确认对话框：role/aria-modal/aria-labelledby 与焦点管理（初始聚焦取消、Tab 框内循环、Esc 取消并还原焦点）', async () => {
+  it('行聚焦按 F2 打开重命名（文件与目录）；非行焦点 / 其他按键不触发也不抢键', async () => {
     installTreeState('writable')
     const w = mountWorkspace()
     await settle()
-    const deleteBtn = w.find('[data-test="strategy-file-row-delete"][data-entry-path="README.md"]')
-    const trigger = deleteBtn.element as HTMLElement
+    // 非行焦点（document 全局）按 F2 不打开：F2 不是全局快捷键
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'F2', bubbles: true }))
+    await settle()
+    expect(w.find('[data-test="strategy-file-rename-dialog"]').exists()).toBe(false)
+
+    const fileRow = w.find('[data-test="strategy-file-tree-file"][data-entry-path="README.md"]')
+    const enterEvent = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+    fileRow.element.dispatchEvent(enterEvent)
+    await settle()
+    expect(enterEvent.defaultPrevented).toBe(false)
+    expect(w.find('[data-test="strategy-file-rename-dialog"]').exists()).toBe(false)
+
+    ;(fileRow.element as HTMLElement).focus()
+    await fileRow.trigger('keydown', { key: 'F2' })
+    await settle()
+    expect(w.find('[data-test="strategy-file-rename-dialog"]').exists()).toBe(true)
+    expect(inputValue(w, 'strategy-file-rename-input')).toBe('README.md')
+    expect(w.findAll('[data-test="strategy-file-rename-dialog"]')).toHaveLength(1)
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await settle()
+    expect(w.find('[data-test="strategy-file-rename-dialog"]').exists()).toBe(false)
+    expect(document.activeElement).toBe(fileRow.element)
+
+    const dirRow = w.find('[data-test="strategy-file-tree-dir"][data-entry-path="docs"]')
+    ;(dirRow.element as HTMLElement).focus()
+    await dirRow.trigger('keydown', { key: 'F2' })
+    await settle()
+    expect(w.find('[data-test="strategy-file-rename-dialog"]').exists()).toBe(true)
+    expect(inputValue(w, 'strategy-file-rename-input')).toBe('docs')
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await settle()
+    expect(document.activeElement).toBe(dirRow.element)
+  })
+
+  it('行菜单下载：文件直接走 filesDownload + 触发浏览器保存、不打开标签；目录无下载项；失败显示可读错误', async () => {
+    const w = mountWorkspace()
+    await settle()
+    await clickRowMenuItem(w, 'README.md', 'download')
+    expect(strategiesApi.filesDownload).toHaveBeenCalledWith('stg_alpha', 'README.md')
+    const downloaded = await vi.mocked(strategiesApi.filesDownload).mock.results[0].value
+    expect(triggerStrategyFileDownload).toHaveBeenCalledWith(downloaded, 'README.md')
+    expect(w.findAll('[data-test="strategy-file-tab"]')).toHaveLength(0)
+    expect(operationError(w).exists()).toBe(false)
+
+    await openRowMenu(w, 'docs')
+    expect(w.findAll('[role="menu"] [role="menuitem"]').map(el => el.attributes('data-test')))
+      .toEqual(['more-menu-item-rename', 'more-menu-item-delete'])
+    await closeRowMenu(w)
+
+    vi.mocked(strategiesApi.filesDownload).mockRejectedValueOnce(
+      new ApiError(403, { error: 'file forbidden', code: 'file_forbidden' }),
+    )
+    await clickRowMenuItem(w, 'config.json', 'download')
+    const error = operationError(w)
+    expect(error.exists()).toBe(true)
+    expect(error.text()).toContain('无权访问该文件')
+    expect(error.text()).not.toContain('file_forbidden')
+    expect(strategiesApi.filesDownload).toHaveBeenCalledTimes(2)
+  })
+
+  it('行菜单显形与触屏规则（样式规则文本）：hover 细指针 + focus-within 显形、hover:none 常显、coarse 44px', () => {
+    const workspacePath = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'StrategyFileWorkspace.vue')
+    const source = readFileSync(workspacePath, 'utf8')
+    expect(source).toMatch(
+      /@media \(hover: hover\)\s*\{\s*\.strategy-file-tree__line:hover\s+\.strategy-file-tree__menu\s*\{[^}]*opacity:\s*1/,
+    )
+    expect(source).toMatch(
+      /\.strategy-file-tree__line:focus-within\s+\.strategy-file-tree__menu\s*\{[^}]*opacity:\s*1/,
+    )
+    expect(source).toMatch(
+      /@media \(hover: none\)\s*\{\s*\.strategy-file-tree__menu\s*\{[^}]*opacity:\s*1/,
+    )
+    expect(source).toMatch(
+      /\.strategy-file-tree__line:hover\s+\.strategy-file-tree__menu\s*\{[^}]*pointer-events:\s*auto/,
+    )
+  })
+
+  it('强确认对话框：role/aria-modal/aria-labelledby 与焦点管理（行菜单触发打开、初始聚焦取消、Tab 框内循环、Esc 取消并还原焦点到行菜单触发器）', async () => {
+    installTreeState('writable')
+    const w = mountWorkspace()
+    await settle()
+    const trigger = rowMenuTrigger(w, 'README.md').element as HTMLElement
     trigger.focus()
     expect(document.activeElement).toBe(trigger)
-    await deleteBtn.trigger('click')
-    await settle()
+    await clickRowMenuItem(w, 'README.md', 'delete')
     const dialog = confirmDialog(w)
     expect(dialog.exists()).toBe(true)
     expect(dialog.attributes('role')).toBe('dialog')
@@ -2036,7 +2275,7 @@ describe('StrategyFileWorkspace · 文件管理（#1315，契约 rest §2.14 / �
     expect(strategiesApi.files).toHaveBeenCalledTimes(1)
   })
 
-  it('模态互斥：新建文件打开后再点上传 / 移动只保留一个 role=dialog[aria-modal]；Esc 关闭最顶层并还原焦点', async () => {
+  it('模态互斥：新建文件打开后再点上传 / 行菜单重命名只保留一个 role=dialog[aria-modal]；Esc 关闭最顶层并还原焦点', async () => {
     installTreeState('writable')
     const w = mountWorkspace()
     await settle()
@@ -2045,7 +2284,6 @@ describe('StrategyFileWorkspace · 文件管理（#1315，契约 rest §2.14 / �
     const newFileBtn = w.find('[data-test="strategy-file-action-new-file"]')
     const uploadEl = uploadBtn.element as HTMLElement
     const newFileEl = newFileBtn.element as HTMLElement
-    const moveBtn = () => w.find('[data-test="strategy-file-row-move"][data-entry-path="README.md"]')
 
     // 新建文件 → 再点上传：只渲染一个 modal，新建对话框关闭、上传对话框可见
     newFileEl.focus()
@@ -2070,25 +2308,24 @@ describe('StrategyFileWorkspace · 文件管理（#1315，契约 rest §2.14 / �
     expect(w.find('[data-test="strategy-file-upload-dialog"]').exists()).toBe(false)
     expect(document.activeElement).toBe(uploadBtn.element)
 
-    // 新建文件 → 再点行内移动：同样只保留一个 modal，移动对话框可见且目标默认当前路径
+    // 新建文件 → 再点行菜单重命名：同样只保留一个 modal，重命名对话框可见且默认当前文件名
     newFileEl.focus()
     await newFileBtn.trigger('click')
     await settle()
     await w.find('[data-test="strategy-file-create-input"]').setValue('draft2.txt')
-    const move = moveBtn()
-    const moveEl = move.element as HTMLElement
-    moveEl.focus()
-    await move.trigger('click')
-    await settle()
+    const renameTriggerEl = rowMenuTrigger(w, 'README.md').element as HTMLElement
+    renameTriggerEl.focus()
+    await clickRowMenuItem(w, 'README.md', 'rename')
     expect(dialogCount()).toBe(1)
     expect(w.find('[data-test="strategy-file-create-dialog"]').exists()).toBe(false)
-    expect(w.find('[data-test="strategy-file-move-dialog"]').exists()).toBe(true)
-    expect(inputValue(w, 'strategy-file-move-target')).toBe('README.md')
+    expect(w.find('[data-test="strategy-file-rename-dialog"]').exists()).toBe(true)
+    expect(inputValue(w, 'strategy-file-rename-input')).toBe('README.md')
+    expect(w.find('[data-test="strategy-file-rename-location"]').text()).toContain('README.md')
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
     await settle()
     expect(dialogCount()).toBe(0)
-    expect(w.find('[data-test="strategy-file-move-dialog"]').exists()).toBe(false)
-    expect(document.activeElement).toBe(moveEl)
+    expect(w.find('[data-test="strategy-file-rename-dialog"]').exists()).toBe(false)
+    expect(document.activeElement).toBe(renameTriggerEl)
   })
 
   it('强确认叠在输入对话框上时只渲染确认框（单一 aria-modal）；取消后回到底层上传对话框，输入值与已选文件保留', async () => {
@@ -2610,15 +2847,11 @@ describe('StrategyFileWorkspace · 操作记录 / 回收站 / 恢复（#1316，�
     await settle()
     await openTrash(w)
     expect(strategiesApi.filesTrash).toHaveBeenCalledTimes(1)
-    await w.find('[data-test="strategy-file-row-delete"][data-entry-path="README.md"]').trigger('click')
-    await settle()
+    await clickRowMenuItem(w, 'README.md', 'delete')
     expect(w.find('[data-test="strategy-file-confirm-dialog"]').exists()).toBe(true)
     await clickTest(w, 'strategy-file-confirm-ok')
     await settle()
-    expect(strategiesApi.filesDelete).toHaveBeenCalledWith('stg_alpha', {
-      path: 'README.md',
-      confirm: true,
-    })
+    expect(strategiesApi.filesDelete).toHaveBeenCalledWith('stg_alpha', { path: 'README.md' })
     expect(strategiesApi.filesTrash).toHaveBeenCalledTimes(2)
     expect(strategiesApi.files).toHaveBeenCalledTimes(2)
     expect(trashPanel(w).exists()).toBe(true)
