@@ -14,7 +14,8 @@ import postcss, { type AtRule, type Container, type Rule } from 'postcss'
 //   5. 仅图标 `<button>` 必须有 `aria-label` 可访问名。
 //
 // 「按钮族」= 共享 `.ds-btn*` / `.ds-link-btn*` 家族 + 下文本票保留的本地类（几何钩子/豁免按钮）。
-// 页签（#1378）、选择器/下拉/日期时间选择器、菜单项（#1376）的 hover 不在本票范围。
+// 页签（#1378）、选择器/下拉/日期时间选择器（#1376）、菜单项（共享菜单模式）与
+// 复选/单选/开关/滑块（#1377）的 hover 不在本票范围。
 
 const SPEC_DIR = dirname(fileURLToPath(import.meta.url))
 const CSS_DIR = join(SPEC_DIR, '..')
@@ -91,7 +92,7 @@ function isInsideCoarseMedia(rule: Rule): boolean {
 }
 
 /** 按钮族类（含已转共享但仍保留的几何钩子、豁免结构按钮、CSS-only 共享按钮原子）。
- *  页签 / 选择器 / 菜单项 / 复选开关不在此列（各归 #1376/#1377/#1378）。 */
+ *  页签（#1378）/ 选择器（#1376）/ 菜单项（共享菜单模式）/ 复选开关（#1377）不在此列。 */
 const BUTTON_FAMILY_HOVER_CLASSES = [
   'default-password-banner__action',
   'about-btn',
