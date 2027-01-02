@@ -4731,15 +4731,16 @@ describe('DashboardView', () => {
     })
 
     it('开启排序按服务端排序窗口请求并展示前 200 条（不是窗口内排序）；三态循环；取消排序回默认请求与默认行序', async () => {
-      // 全集 250 条：默认响应窗 = ids 1..200；time = (251 - id) * 10（id 250 最早 00:00:10，id 1 最晚 00:41:40）
-      // → 按 time 升序的服务端前 200 = ids 250..51，与默认窗（1..200）不同：窗口内排序会错给出 200..1。
+      // 全集 250 条：默认响应窗 = ids 51..250；time = (251 - id) * 10（id 250 最早 00:00:10，id 1 最晚 00:41:40）
+      // → 按 time 升序的服务端前 200 = ids 250..51，降序 = ids 1..200，三者与默认窗（51..250）都不同：
+      // ① 窗口内排序会错给出 200..1；② 取消排序若没回默认请求/默认序，行序会与降序混同。
       const allOrders = Array.from({ length: 250 }, (_, index) => {
         const id = index + 1
         return order({
           order_id: id,
           time: (251 - id) * 10,
           seq: id,
-          // store 默认 sort_key 降序 = order_id 升序（默认窗前 200 展示为 1..200）
+          // store 默认 sort_key 降序 = order_id 升序（默认窗 51..250 展示为 51..250）
           sort_key: String(1000 - id).padStart(4, '0'),
         })
       })
@@ -4751,16 +4752,16 @@ describe('DashboardView', () => {
           const items = query.dir === 'desc' ? sorted.slice(-200).reverse() : sorted.slice(0, 200)
           return orderListResponse(items)
         }
-        return orderListResponse(allOrders.slice(0, 200))
+        return orderListResponse(allOrders.slice(50))
       })
       const w = await mountDashboard()
-      // 未开启排序：默认请求不带 sort/dir；展示默认窗前 200（默认行序）
+      // 未开启排序：默认请求不带 sort/dir；展示默认窗前 200（默认行序 51..250）
       expect(orderRowIds(w)).toHaveLength(200)
-      expect(orderRowIds(w)).toEqual(Array.from({ length: 200 }, (_, i) => i + 1))
+      expect(orderRowIds(w)).toEqual(Array.from({ length: 200 }, (_, i) => i + 51))
       expect('sort' in calls[0]!).toBe(false)
       expect('dir' in calls[0]!).toBe(false)
 
-      // 升序：请求携带 sort=time&dir=asc；展示服务端排序窗（ids 250..51），不是对默认窗 1..200 做窗口内排序
+      // 升序：请求携带 sort=time&dir=asc；展示服务端排序窗（ids 250..51），不是对默认窗 51..250 做窗口内排序
       await clickOrderSort(w, 'time')
       expect(lastCall(calls)).toMatchObject({ sort: 'time', dir: 'asc', limit: 200 })
       expect(orderRowIds(w)).toEqual(Array.from({ length: 200 }, (_, i) => 250 - i))
@@ -4774,14 +4775,49 @@ describe('DashboardView', () => {
       expect(orderAriaSort(w, 'time')).toBe('descending')
       expect(orderSortIndicator(w, 'time')).toBe('▼')
 
-      // 三态取消：请求不带 sort/dir，回默认窗与默认行序；aria-sort / 指示器复位
+      // 三态取消：请求不带 sort/dir，回默认窗与默认行序（51..250，区别于此前的降序 1..200）；
+      // aria-sort / 指示器复位
       await clickOrderSort(w, 'time')
       const last = lastCall(calls)
       expect('sort' in last).toBe(false)
       expect('dir' in last).toBe(false)
-      expect(orderRowIds(w)).toEqual(Array.from({ length: 200 }, (_, i) => i + 1))
+      expect(orderRowIds(w)).toEqual(Array.from({ length: 200 }, (_, i) => i + 51))
       expect(orderAriaSort(w, 'time')).toBe('none')
       expect(orderSortIndicator(w, 'time')).toBe('')
+      w.unmount()
+    })
+
+    it('9 个可排数据列的 sort/dir 请求映射逐列对得上服务端白名单（契约 rest §2.9.2 委托白名单）', async () => {
+      const rows = [
+        order({ order_id: 1, sort_key: 'k-1' }),
+        order({ order_id: 2, sort_key: 'k-2' }),
+      ]
+      const calls: Array<Record<string, unknown>> = []
+      vi.mocked(tdApi.getOrders).mockImplementation(async (query) => {
+        calls.push({ ...(query as Record<string, unknown>) })
+        return orderListResponse(rows)
+      })
+      const w = await mountDashboard()
+      // 独立 oracle：委托白名单字段名（rest §2.9.2），不 import 实现常量
+      const mapping: Array<readonly [string, string]> = [
+        ['orderContract', 'instrument_id'],
+        ['source', 'strategy_id'],
+        ['account', 'account_id'],
+        ['direction', 'direction'],
+        ['filled', 'volume_traded'],
+        ['price', 'price'],
+        ['avgPrice', 'avg_price'],
+        ['time', 'time'],
+        ['status', 'status'],
+      ]
+      for (const [key, field] of mapping) {
+        await clickOrderSort(w, key)
+        const query = lastCall(calls)
+        expect(query.sort, `orders/${key} sort 字段`).toBe(field)
+        expect(query.dir, `orders/${key} dir`).toBe('asc')
+      }
+      // 初始 1 次 + 9 列各切换 1 次重拉
+      expect(calls).toHaveLength(10)
       w.unmount()
     })
 

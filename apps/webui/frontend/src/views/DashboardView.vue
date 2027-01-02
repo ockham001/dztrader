@@ -28,6 +28,8 @@ import {
 } from '@/composables/tdAccountSession'
 import { formatAgeAgo } from '@/composables/format'
 import {
+  TD_DIRECTION_SORT_ORDER,
+  TD_ORDER_STATUS_SORT_ORDER,
   formatTdAvgPrice,
   formatTdPrice,
   formatTdTime,
@@ -1293,14 +1295,6 @@ const ORDER_SORT_FIELDS: Readonly<Record<string, string>> = {
   status: 'status',
 }
 
-/** 方向定义序（契约 rest §2.9.3：Long / Short / Net / Unknown） */
-const ORDER_DIRECTION_SORT_ORDER: readonly string[] = ['Long', 'Short', 'Net', 'Unknown']
-/** 委托状态定义序（契约 rest §2.9.3 列示顺序，Unknown 最后） */
-const ORDER_STATUS_SORT_ORDER: readonly string[] = [
-  'Submitting', 'NotTraded', 'PartTraded', 'AllTraded', 'Cancelled', 'Rejected',
-  'PartTradedCancelled', 'Unknown',
-]
-
 /** 委托表可排序列：固定核心「合约」+ 8 可调数据列；「操作」列不在其中 */
 const ORDER_SORTABLE_KEYS: readonly string[] = [
   ...ORDER_CORE_COLUMNS.map(column => column.key),
@@ -1311,7 +1305,8 @@ const ORDER_SORTABLE_KEYS: readonly string[] = [
  * 委托列排序值（口径与服务端 rest §2.9.2 同源）：
  * - 文本：合约 `instrument_id` / 策略 `strategy_id` / 账户 `account_id`（账户显示展示名，但排序键
  *   与服务端白名单同源——服务端无展示名，#1370 交易委托先例）；
- * - 枚举：买卖按 §2.9.3 方向列示顺序、状态按 §2.9.3 状态列示顺序（Unknown 最后）；
+ * - 枚举：买卖按 §2.9.3 方向列示顺序、状态按 §2.9.3 状态列示顺序（Unknown 最后）——顺序常量单源在
+ *   `tdOrderView` 的 `TD_DIRECTION_SORT_ORDER` / `TD_ORDER_STATUS_SORT_ORDER`；
  * - 数字：已成取 `volume_traded`、价格取 `price`、均价取 `avg_price`；
  * - 均价：未成交（`volume_traded=0`）按空值（与服务端 `CASE WHEN volume_traded=0 THEN NULL` 同口径）；
  * - 时间：无日期列 → 只按交易日内秒（`(time+21600)%86400`，`time=-1` 按 -1），不按显示串；
@@ -1326,7 +1321,7 @@ function orderSortValue(row: TdOrderRow, key: string): TableRowSortValue {
     case 'account':
       return textSortValue(row.account_id)
     case 'direction':
-      return enumSortValue(row.direction, ORDER_DIRECTION_SORT_ORDER)
+      return enumSortValue(row.direction, TD_DIRECTION_SORT_ORDER)
     case 'filled':
       return numberSortValue(row.volume_traded)
     case 'price':
@@ -1336,7 +1331,7 @@ function orderSortValue(row: TdOrderRow, key: string): TableRowSortValue {
     case 'time':
       return timeSortValue(null, row.time)
     case 'status':
-      return enumSortValue(row.status, ORDER_STATUS_SORT_ORDER)
+      return enumSortValue(row.status, TD_ORDER_STATUS_SORT_ORDER)
     default:
       return textSortValue(null)
   }

@@ -58,6 +58,24 @@ export function formatTdTime(seconds: number): string {
   return `${hh}:${mm}:${ss}`
 }
 
+/**
+ * 方向枚举定义序（契约 rest §2.9.3 方向枚举行列示顺序：Long / Short / Net / Unknown，Unknown 末位）。
+ * 行排序枚举列按定义序比较的唯一来源（#1371 仪表盘委托与 #1369 交易数据页持仓共用；降序是整列
+ * 反转）。与持仓默认行序（服务端文本序 Short < Unknown < Net < Long）不同，勿混用。
+ */
+export const TD_DIRECTION_SORT_ORDER: readonly string[] = ['Long', 'Short', 'Net', 'Unknown']
+
+/**
+ * 委托 / 成交状态枚举定义序（契约 rest §2.9.3 状态枚举表列示顺序：Submitting → NotTraded →
+ * PartTraded → AllTraded → Cancelled → Rejected → PartTradedCancelled → Unknown，Unknown 末位）。
+ * 行排序枚举列按定义序比较的唯一来源（#1371 仪表盘委托；交易数据页服务端排序按同一顺序，
+ * 见 rest §2.9.2）。
+ */
+export const TD_ORDER_STATUS_SORT_ORDER: readonly string[] = [
+  'Submitting', 'NotTraded', 'PartTraded', 'AllTraded', 'Cancelled', 'Rejected',
+  'PartTradedCancelled', 'Unknown',
+]
+
 /** 方向文案（契约 rest §2.9.3：Long / Short / Net / Unknown） */
 export function tdDirectionText(direction: TdOrderRow['direction']): string {
   switch (direction) {
