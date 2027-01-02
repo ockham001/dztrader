@@ -440,7 +440,7 @@ The shared `FloatingWindow`'s second admin workspace (ADR 0099), replacing the r
 
 ### File type icons
 
-File-type icons are the one chromatic exception in the chrome (see The Achromatic Chrome Rule). The file tree, editor tabs and preview share a single extension mapping and render **Material Icon Theme** (MIT) icons from a vendored common subset — the assets will ship in the repository with their LICENSE file, so there is no runtime network dependency. BIN / LOG and registered text badges do not change, and monochrome UI icons (navigation, buttons, toolbars) stay monochrome; only file-type identification gains hue. Target state; implementation ticket #1374 (not yet landed).
+File-type icons are the one chromatic exception in the chrome (see The Achromatic Chrome Rule). The file tree, editor tabs and preview share a single extension mapping and render **Material Icon Theme** (MIT) icons from a vendored common subset (`apps/webui/frontend/public/icons/material/`, 15 file-type icons plus `LICENSE` and `VENDORED.md`) — so there is no runtime network dependency; directory folder glyphs stay monochrome built-ins. BIN / LOG and registered text badges do not change, and monochrome UI icons (navigation, buttons, toolbars) stay monochrome; only file-type identification gains hue. Landed in #1374.
 
 ### Notifications (toasts)
 

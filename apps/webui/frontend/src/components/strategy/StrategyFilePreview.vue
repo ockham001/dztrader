@@ -35,6 +35,10 @@ import {
   type StrategyFileLanguage,
 } from '@/components/strategy/strategyFileLanguages'
 import {
+  StrategyFileIcon,
+  strategyFileIconName,
+} from '@/components/strategy/strategyFileIcons'
+import {
   formatStrategyFileMtime,
   STRATEGY_LOG_TAIL_BYTES,
   strategyFileBaseName,
@@ -243,6 +247,13 @@ const displayMeta = computed<DisplayMeta | null>(() => {
     isLog: current.is_log === true,
     readOnlyReason: readOnlyReasonText.value,
   }
+})
+
+/** 预览元数据行的文件类型图标：与文件树 / 标签页共用 `strategyFileIcons` 的单一映射 */
+const metaIconName = computed<string>(() => {
+  const current = displayMeta.value
+  if (!current) return ''
+  return strategyFileIconName(current.name, { isLog: current.isLog, binary: current.binary })
 })
 
 const canDownload = computed<boolean>(() => {
@@ -836,6 +847,7 @@ onBeforeUnmount(() => {
     :data-tab-key="tab.key"
   >
     <div v-if="displayMeta" class="strategy-file-preview__meta" data-test="strategy-file-meta">
+      <StrategyFileIcon :name="metaIconName" data-test="strategy-file-meta-icon" />
       <span class="strategy-file-preview__meta-name" data-test="strategy-file-meta-name">
         {{ displayMeta.name }}
       </span>

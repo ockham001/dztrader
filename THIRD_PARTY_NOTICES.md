@@ -352,6 +352,18 @@ API 许可文本，只有采集库合规文档。
 | 2026-12-12 | vnpy 同类项目 PyPI sdist 实测：13 家厂商包 0.66–20.5 MB（抽样解包含厂商二进制），`vnpy_gm` 5,829 B（无二进制；`Requires-Dist: gm>=3.0.177`），仅在 `gm_datafeed.py` 里 `from gm.api import …` / `from gm.enum import …` |
 | 2026-12-12 | 入库 17 文件完成：#814 引入 `scripts/vendor_gm.py`（`--sync` / `--check` / `--selftest`）+ `third_party/gm/VENDORED.md`（R1–R4）；preflight 接入 `--check` |
 
+## Material Icon Theme（MIT）
+
+前端文件类型图标使用 Material Icon Theme 常用子集：策略文件工作区的文件树、编辑器标签页与预览共用
+`apps/webui/frontend/src/components/strategy/strategyFileIcons.ts` 的单一扩展名映射；目录与其余单色 UI 图标不变。
+
+- 上游：https://github.com/material-extensions/vscode-material-icon-theme（npm `material-icon-theme@5.42.0`）
+- 许可：MIT（Copyright (c) 2025 Material Extensions）；全文随资产入库于
+  `apps/webui/frontend/public/icons/material/LICENSE`
+- 入库文件：`apps/webui/frontend/public/icons/material/` 下 15 个原样复制的 SVG（不修改）+ `LICENSE` + `VENDORED.md`
+- 版本 / 发布物 SHA-256 / 升级纪律：见 `apps/webui/frontend/public/icons/material/VENDORED.md`
+- 未引入 npm 运行时依赖：SVG 由 Vite 从 `public/` 直出（`/icons/material/<id>.svg`），无构建期或运行期远程请求
+
 ## 范围说明
 
 - 本文件记录第三方内容与参考实现的归属与许可，覆盖三类：
@@ -366,5 +378,8 @@ API 许可文本，只有采集库合规文档。
     MIT）：其 SPDX 许可头随文件本身入库，版本 / SHA-256 / 升级纪律见同目录 `VENDORED.md`；
     **随 SDK 分发包**的许可声明与打包归 issue #7
     （[ADR 0026](docs/adr/0026-strategy-sdk-nlohmann-json.md) 决策 5）。
+  - **随源码入库（前端静态资源）**：Material Icon Theme 常用子集（`apps/webui/frontend/public/icons/material/`，
+    MIT）：15 个原样 SVG + `LICENSE` 全文 + `VENDORED.md`（版本 / 发布物 SHA-256 / 升级纪律），
+    见「Material Icon Theme（MIT）」一节。
 - 其他第三方依赖（Boost、Drogon、spdlog、SQLite、msgpack-cxx 等）以依赖包形式引入、不随源码
   入库，其许可与归属由各自上游 / 依赖包提供，不在本文件重复；本项目自身代码以 MIT 许可发布。

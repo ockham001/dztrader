@@ -58,6 +58,18 @@
   flex-basis: 16px;
 }
 
+/* 文件类型彩色图标（#1374）：Material Icon Theme 子集是真实着色 SVG，不走 [data-icon] 的
+   单色蒙版；蒙版规则本身（layout.css）保持不动，仅由本类对彩色文件图标做定向覆盖。 */
+[data-icon].strategy-file-icon--material {
+  -webkit-mask-image: none;
+  mask-image: none;
+  background-color: transparent;
+  background-image: var(--icon-url);
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: contain;
+}
+
 .mono,
 .num,
 code,
