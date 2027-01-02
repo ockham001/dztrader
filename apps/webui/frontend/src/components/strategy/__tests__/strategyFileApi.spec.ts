@@ -382,28 +382,28 @@ describe('strategiesApi · 工作区文件管理端点（#1315，契约 rest §2
     expect((exists as ApiError).body?.code).toBe('file_exists')
   })
 
-  it('filesMove / filesDelete：JSON body 形状（普通调用不带 confirm，受保护操作带 confirm:true），返回与错误保留 code', async () => {
+  it('filesRename / filesDelete：JSON body 形状（普通调用不带 confirm，受保护操作带 confirm:true），返回与错误保留 code', async () => {
     const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => jsonResp(200, {
-      ok: true, from: 'a.txt', to: 'dir/b.txt',
+      ok: true, path: 'dir/b.txt',
     }))
     vi.stubGlobal('fetch', fetchMock)
 
-    const moved = await strategiesApi.filesMove('stg_demo', { from: 'a.txt', to: 'dir/b.txt' })
-    expect(moved).toEqual({ ok: true, from: 'a.txt', to: 'dir/b.txt' })
-    expect(fetchMock.mock.calls[0][0]).toBe('/api/strategies/stg_demo/files/move')
-    const moveInit = fetchMock.mock.calls[0][1] as RequestInit
-    expect(moveInit.method).toBe('POST')
-    expect(JSON.parse(String(moveInit.body))).toEqual({ from: 'a.txt', to: 'dir/b.txt' })
-    expect(String(moveInit.body)).not.toContain('confirm')
+    const renamed = await strategiesApi.filesRename('stg/a b', { path: 'a.txt', name: 'b.txt' })
+    expect(renamed).toEqual({ ok: true, path: 'dir/b.txt' })
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/strategies/stg%2Fa%20b/files/rename')
+    const renameInit = fetchMock.mock.calls[0][1] as RequestInit
+    expect(renameInit.method).toBe('POST')
+    expect(JSON.parse(String(renameInit.body))).toEqual({ path: 'a.txt', name: 'b.txt' })
+    expect(String(renameInit.body)).not.toContain('confirm')
 
     vi.mocked(fetchMock).mockResolvedValueOnce(jsonResp(200, {
-      ok: true, from: 'native_exe', to: 'native_exe.bak',
+      ok: true, path: 'native_exe.bak',
     }))
-    await strategiesApi.filesMove('stg_demo', {
-      from: 'native_exe', to: 'native_exe.bak', confirm: true,
+    await strategiesApi.filesRename('stg_demo', {
+      path: 'native_exe', name: 'native_exe.bak', confirm: true,
     })
     expect(JSON.parse(String((fetchMock.mock.calls[1][1] as RequestInit).body)))
-      .toEqual({ from: 'native_exe', to: 'native_exe.bak', confirm: true })
+      .toEqual({ path: 'native_exe', name: 'native_exe.bak', confirm: true })
 
     vi.mocked(fetchMock).mockResolvedValueOnce(jsonResp(200, { ok: true }))
     const deleted = await strategiesApi.filesDelete('stg_demo', { path: 'app.log' })
@@ -421,11 +421,11 @@ describe('strategiesApi · 工作区文件管理端点（#1315，契约 rest §2
     vi.mocked(fetchMock).mockResolvedValueOnce(jsonResp(409, {
       error: 'confirmation required', code: 'confirmation_required',
     }))
-    const moveConfirm = await strategiesApi.filesMove('stg_demo', { from: 'config.json', to: 'config2.json' })
+    const renameConfirm = await strategiesApi.filesRename('stg_demo', { path: 'config.json', name: 'config2.json' })
       .catch((e: unknown) => e)
-    expect(moveConfirm).toBeInstanceOf(ApiError)
-    expect((moveConfirm as ApiError).status).toBe(409)
-    expect((moveConfirm as ApiError).body?.code).toBe('confirmation_required')
+    expect(renameConfirm).toBeInstanceOf(ApiError)
+    expect((renameConfirm as ApiError).status).toBe(409)
+    expect((renameConfirm as ApiError).body?.code).toBe('confirmation_required')
 
     vi.mocked(fetchMock).mockResolvedValueOnce(jsonResp(403, {
       error: 'file forbidden', code: 'file_forbidden',

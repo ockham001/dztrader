@@ -883,18 +883,17 @@ export interface StrategyWorkspaceUploadResponse {
   etag?: string
 }
 
-/** `POST .../files/move` 请求体（#1315）：根相对 `from` / `to`；受保护路径需 `confirm:true` */
-export interface StrategyWorkspaceMoveBody {
-  from: string
-  to: string
+/** `POST .../files/rename` 请求体（#1380）：根相对 `path` + 新单段文件名 `name`（不含目录分隔符）；受保护路径需 `confirm:true` */
+export interface StrategyWorkspaceRenameBody {
+  path: string
+  name: string
   confirm?: boolean
 }
 
-/** `POST .../files/move` 响应：200 `{"ok":true,"from","to"}` */
-export interface StrategyWorkspaceMoveResponse {
+/** `POST .../files/rename` 响应：200 `{"ok":true,"path": <新根相对路径>}` */
+export interface StrategyWorkspaceRenameResponse {
   ok: true
-  from: string
-  to: string
+  path: string
 }
 
 /** `POST .../files/delete` 请求体（#1315）：受保护 / 破坏性操作需 `confirm:true` */

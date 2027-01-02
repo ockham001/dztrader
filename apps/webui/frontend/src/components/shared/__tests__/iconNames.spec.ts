@@ -59,6 +59,7 @@ const DYNAMIC_ICON_NAME_SOURCES: Record<string, string> = {
   'views/LoginView.vue': 'passwordIcon（密码可见性 → Eye / EyeInvisible）',
   'views/PlaceholderView.vue': 'route.meta.icon（缺省回退 tool）',
   'components/layout/TopbarMetricBadge.vue': 'props.icon（由 Topbar 的 RESOURCE_ICONS 传入）',
+  'components/shared/MoreMenu.vue': 'MoreMenuItem.icon（调用方传入的菜单项图标名；#1380 行菜单为 Edit-2 / download / Delete）',
 }
 
 interface IconUsage {

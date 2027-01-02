@@ -199,6 +199,49 @@ TEST_F(StrategyFilesTest, ValidateRelativePathRejectsReservedNamesAndWindowsInva
     }
 }
 
+// #1380：rename 新名单段文件名校验——复用每段语法，另要求非空且不含目录分隔符。
+TEST_F(StrategyFilesTest, ValidateRenameNameIsSingleSegment) {
+    for (const char* name :
+         // NOLINT(non-ascii-path): pure name-validation case
+         {"a", "a.txt", ".hidden", "name with space.txt", "名字.txt", "a.b", "console", "COM0",
+          "nul_ok.txt"}) {
+        SCOPED_TRACE(name);
+        EXPECT_TRUE(is_valid_strategy_workspace_rename_name(name)) << name;
+    }
+
+    const std::vector<std::string> bad = {
+        "",
+        "a/b",
+        "a\\b",
+        "/abs",
+        ".",
+        "..",
+        "CON",
+        "con",
+        "NUL.txt",
+        "com1",
+        "LPT9.log",
+        "aux.txt",
+        "a:b",
+        "a|b",
+        "a<b",
+        "a>b",
+        "a?b",
+        "a*b",
+        "a\"b",
+        "trailing.",
+        "trailing ",
+        std::string("a\0b", 3),
+        std::string(1, '\x01'),
+        std::string(1, '\x7f'),
+        std::string(4097, 'a'),
+    };
+    for (const std::string& name : bad) {
+        SCOPED_TRACE(name);
+        EXPECT_FALSE(is_valid_strategy_workspace_rename_name(name)) << name;
+    }
+}
+
 TEST_F(StrategyFilesTest, ParseDecimalUint64) {
     std::uint64_t value = 42;
     EXPECT_TRUE(parse_strategy_uint64_decimal("0", value));

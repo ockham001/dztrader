@@ -556,7 +556,7 @@ bool parse_upload_confirm_query(const drogon::HttpRequestPtr& req, bool& out) {
 /// 工作区受保护路径判定（基于登记路径集合；契约 rest §2.14 / ADR 0099）：
 /// `exe` / 配置 / 简介 / `logs_dir` 自身、`logs_dir` 子树、文件名以 `.log` 结尾；
 /// `ancestor_of_registered=true` 时，目标目录为任一登记路径的祖先也算受保护
-/// （移动 / 删除目录含登记文件需 confirm）。
+/// （重命名 / 删除目录含登记文件需 confirm）。
 bool workspace_path_protected(const WorkspaceRegisteredPaths& paths,
                               const std::filesystem::path& normalized,
                               bool ancestor_of_registered) {
@@ -762,27 +762,17 @@ std::string config_target_audit_label(const nlohmann::json& config,
     return "kind:config";
 }
 
-/// move / rename 动作判定（同父目录记 rename，否则 move；路径非法时回落 move）。
-std::string strategy_move_action_name(const nlohmann::json& config,
-                                      const std::string& from,
-                                      const std::string& to) {
-    const auto from_valid = validate_strategy_relative_path(from);
-    const auto to_valid = validate_strategy_relative_path(to);
-    if (!from_valid.has_value() || !to_valid.has_value() || from_valid->empty() ||
-        to_valid->empty()) {
-        return "move";
+/// 重命名目标根相对路径（源路径合法且非根、新名为合法单段文件名时返回同父目录 + name；
+/// 否则 nullopt；不做存在性 / 符号链接检查）。
+std::optional<std::string> rename_target_relative(std::string_view path, std::string_view name) {
+    const auto from_valid = validate_strategy_relative_path(path);
+    if (!from_valid.has_value() || from_valid->empty() ||
+        !is_valid_strategy_workspace_rename_name(name)) {
+        return std::nullopt;
     }
-    const auto root = strategy_workspace_root(config);
-    if (root.empty()) {
-        return "move";
-    }
-    const auto from_norm =
-        platform::normalize_strategy_path(root / std::filesystem::path(*from_valid));
-    const auto to_norm = platform::normalize_strategy_path(root / std::filesystem::path(*to_valid));
-    if (from_norm.empty() || to_norm.empty()) {
-        return "move";
-    }
-    return from_norm.parent_path() == to_norm.parent_path() ? "rename" : "move";
+    const std::filesystem::path parent = std::filesystem::path(*from_valid).parent_path();
+    return (parent.empty() ? std::filesystem::path(name) : parent / std::filesystem::path(name))
+        .generic_string();
 }
 
 /// 登记文件类别 → 审计 path 标识 `kind:<key>`。
@@ -2792,7 +2782,7 @@ void StrategyCtrl::create_workspace_file(
         std::move(callback), ctx.pool_failure("create", path));
 }
 
-void StrategyCtrl::move_workspace_file(
+void StrategyCtrl::rename_workspace_file(
     const drogon::HttpRequestPtr& req,
     std::function<void(const drogon::HttpResponsePtr&)>&& callback,
     const std::string& id) {
@@ -2810,62 +2800,60 @@ void StrategyCtrl::move_workspace_file(
     const auto home_dir = dztrader::paths::home();
     const StrategyFileAuditContext ctx{repo_, backup_root_, retention_config_,
                                        strategy_request_actor(req), id};
-    auto read_move_body = [&](nlohmann::json& body, std::string& from, std::string& to,
-                              bool& confirm) -> drogon::HttpResponsePtr {
-        try {
-            body = nlohmann::json::parse(req->getBody());
-        } catch (const std::exception&) {
-            ctx.failed("move", "", "invalid_json");
-            return error_with_code(drogon::k400BadRequest, "invalid json", "invalid_json");
-        }
-        if (!body.is_object()) {
-            ctx.failed("move", "", "invalid_body");
-            return error_with_code(drogon::k400BadRequest, "bad request", "invalid_body");
-        }
-        const auto from_it = body.find("from");
-        const auto to_it = body.find("to");
-        if (from_it == body.end() || !from_it->is_string() || to_it == body.end() ||
-            !to_it->is_string()) {
-            ctx.failed("move", strategy_json_string(body, "to"), "invalid_body");
-            return error_with_code(drogon::k400BadRequest, "bad request", "invalid_body");
-        }
-        from = from_it->get<std::string>();
-        to = to_it->get<std::string>();
-        const std::string action = strategy_move_action_name(snapshot, from, to);
-        if (const auto confirm_it = body.find("confirm"); confirm_it != body.end()) {
-            if (!confirm_it->is_boolean()) {
-                ctx.failed(action, to, "invalid_body");
-                return error_with_code(drogon::k400BadRequest, "bad request", "invalid_body");
-            }
-            confirm = confirm_it->get<bool>();
-        }
-        return {};
-    };
     nlohmann::json body;
-    std::string from;
-    std::string to;
-    bool confirm = false;
-    if (auto error = read_move_body(body, from, to, confirm)) {
-        callback(std::move(error));
+    try {
+        body = nlohmann::json::parse(req->getBody());
+    } catch (const std::exception&) {
+        ctx.failed("rename", "", "invalid_json");
+        callback(error_with_code(drogon::k400BadRequest, "invalid json", "invalid_json"));
         return;
+    }
+    if (!body.is_object()) {
+        ctx.failed("rename", "", "invalid_body");
+        callback(error_with_code(drogon::k400BadRequest, "bad request", "invalid_body"));
+        return;
+    }
+    const auto path_it = body.find("path");
+    const auto name_it = body.find("name");
+    if (path_it == body.end() || !path_it->is_string() || name_it == body.end() ||
+        !name_it->is_string()) {
+        ctx.failed("rename", strategy_json_string(body, "path"), "invalid_body");
+        callback(error_with_code(drogon::k400BadRequest, "bad request", "invalid_body"));
+        return;
+    }
+    const std::string path = path_it->get<std::string>();
+    const std::string name = name_it->get<std::string>();
+    bool confirm = false;
+    if (const auto confirm_it = body.find("confirm"); confirm_it != body.end()) {
+        if (!confirm_it->is_boolean()) {
+            ctx.failed("rename", path, "invalid_body");
+            callback(error_with_code(drogon::k400BadRequest, "bad request", "invalid_body"));
+            return;
+        }
+        confirm = confirm_it->get<bool>();
     }
     const std::string strategy_id = id;
     const bool writable = strategy_workspace_writable(snapshot, process_mirror_.get(), id);
-    const std::string action = strategy_move_action_name(snapshot, from, to);
+    const auto target_rel = rename_target_relative(path, name);
+    const std::string early_audit_path = target_rel.value_or(path);
+    // 写目标占用：提交 worker 前占源路径 + 目标路径（同一路径去重）。
     std::vector<std::filesystem::path> lock_paths;
-    if (const auto target = pure_workspace_write_target(snapshot, from, configs_dir, home_dir);
+    if (const auto target = pure_workspace_write_target(snapshot, path, configs_dir, home_dir);
         target.has_value()) {
         lock_paths.push_back(*target);
     }
-    if (const auto target = pure_workspace_write_target(snapshot, to, configs_dir, home_dir);
-        target.has_value() &&
-        std::find(lock_paths.begin(), lock_paths.end(), *target) == lock_paths.end()) {
-        lock_paths.push_back(*target);
+    if (target_rel.has_value()) {
+        if (const auto target =
+                pure_workspace_write_target(snapshot, *target_rel, configs_dir, home_dir);
+            target.has_value() &&
+            std::find(lock_paths.begin(), lock_paths.end(), *target) == lock_paths.end()) {
+            lock_paths.push_back(*target);
+        }
     }
     std::shared_ptr<WriteLockGuard> hold;
     if (!lock_paths.empty()) {
         if (!write_locks_->try_acquire(lock_paths)) {
-            ctx.failed(action, to, "file_busy");
+            ctx.failed("rename", early_audit_path, "file_busy");
             callback(error_with_code(drogon::k409Conflict, "file busy", "file_busy"));
             return;
         }
@@ -2877,33 +2865,33 @@ void StrategyCtrl::move_workspace_file(
         hold ? std::function<void()>([hold]() { hold->release(); }) : std::function<void()>{};
     run_pool_task_locked(
         /*transfer=*/false, std::move(cleanup),
-        [snapshot, configs_dir, home_dir, from, to, confirm, writable, strategy_id, action,
+        [snapshot, configs_dir, home_dir, path, name, confirm, writable, strategy_id,
          ctx]() -> drogon::HttpResponsePtr {
-            // 1. 路径语法校验（from / to 任一非法 → 400 invalid_path）。
-            const auto from_valid = validate_strategy_relative_path(from);
-            const auto to_valid = validate_strategy_relative_path(to);
-            if (!from_valid.has_value() || !to_valid.has_value()) {
-                ctx.failed(action, to, "invalid_path");
+            // 1. path / name 语法校验（任一非法 → 400 invalid_path）。
+            const auto from_valid = validate_strategy_relative_path(path);
+            if (!from_valid.has_value() || !is_valid_strategy_workspace_rename_name(name)) {
+                ctx.failed("rename", path, "invalid_path");
                 return error_with_code(drogon::k400BadRequest, "invalid path", "invalid_path");
             }
             // 2. 源为根（空串）→ 403 file_forbidden。
-            if (from.empty()) {
-                ctx.failed(action, to, "file_forbidden");
+            if (from_valid->empty()) {
+                ctx.failed("rename", "", "file_forbidden");
                 return error_with_code(drogon::k403Forbidden, "file forbidden", "file_forbidden");
             }
-            // 3. resolve from（必须存在；symlink / 系统目录 403）。
+            const std::string target_path = rename_target_relative(path, name).value_or(path);
+            // 3. 解析源（必须存在；symlink / 系统路径 / 越界 403）。
             const auto from_resolved =
-                resolve_strategy_workspace_path(snapshot, from, configs_dir, home_dir);
+                resolve_strategy_workspace_path(snapshot, path, configs_dir, home_dir);
             switch (from_resolved.status) {
                 case StrategyWorkspacePathStatus::InvalidPath:
-                    ctx.failed(action, to, "invalid_path");
+                    ctx.failed("rename", target_path, "invalid_path");
                     return error_with_code(drogon::k400BadRequest, "invalid path", "invalid_path");
                 case StrategyWorkspacePathStatus::Forbidden:
-                    ctx.failed(action, to, "file_forbidden");
+                    ctx.failed("rename", target_path, "file_forbidden");
                     return error_with_code(drogon::k403Forbidden, "file forbidden",
                                            "file_forbidden");
                 case StrategyWorkspacePathStatus::NotFound:
-                    ctx.failed(action, to, "file_not_found");
+                    ctx.failed("rename", target_path, "file_not_found");
                     return error_with_code(drogon::k404NotFound, "file not found",
                                            "file_not_found");
                 case StrategyWorkspacePathStatus::Ok:
@@ -2911,32 +2899,22 @@ void StrategyCtrl::move_workspace_file(
             }
             const auto from_norm = from_resolved.normalized;
             if (from_norm.empty() || from_norm == from_resolved.root_norm) {
-                ctx.failed(action, to, "file_forbidden");
+                ctx.failed("rename", target_path, "file_forbidden");
                 return error_with_code(drogon::k403Forbidden, "file forbidden", "file_forbidden");
             }
-            // 4. to 是 from 的后代（from/ 前缀，含 from 为文件情形）→ 400 invalid_path。
-            if (!to.empty()) {
-                const auto to_candidate = platform::normalize_strategy_path(
-                    from_resolved.root_norm / std::filesystem::path(*to_valid));
-                if (!to_candidate.empty() && to_candidate != from_norm &&
-                    platform::path_within(to_candidate, from_norm)) {
-                    ctx.failed(action, to, "invalid_path");
-                    return error_with_code(drogon::k400BadRequest, "invalid path", "invalid_path");
-                }
-            }
-            // 5. resolve write target to（父目录缺失 / 非目录 404；symlink / 系统目录 403）。
+            // 4. 解析目标（同父目录 + name；symlink / 系统路径 / 越界 403）。
             const auto to_resolved =
-                resolve_strategy_workspace_write_path(snapshot, to, configs_dir, home_dir);
+                resolve_strategy_workspace_write_path(snapshot, target_path, configs_dir, home_dir);
             switch (to_resolved.status) {
                 case StrategyWorkspacePathStatus::InvalidPath:
-                    ctx.failed(action, to, "invalid_path");
+                    ctx.failed("rename", target_path, "invalid_path");
                     return error_with_code(drogon::k400BadRequest, "invalid path", "invalid_path");
                 case StrategyWorkspacePathStatus::Forbidden:
-                    ctx.failed(action, to, "file_forbidden");
+                    ctx.failed("rename", target_path, "file_forbidden");
                     return error_with_code(drogon::k403Forbidden, "file forbidden",
                                            "file_forbidden");
                 case StrategyWorkspacePathStatus::NotFound:
-                    ctx.failed(action, to, "file_not_found");
+                    ctx.failed("rename", target_path, "file_not_found");
                     return error_with_code(drogon::k404NotFound, "file not found",
                                            "file_not_found");
                 case StrategyWorkspacePathStatus::Ok:
@@ -2945,36 +2923,35 @@ void StrategyCtrl::move_workspace_file(
             const auto to_norm = to_resolved.normalized;
             const std::string audit_path =
                 strategy_audit_path_label(snapshot, to_norm, configs_dir);
-            // 6. 目标已存在（含 to=root）→ 409 file_exists。
+            // 5. 目标已存在（含与源同名）→ 409 file_exists。
             if (to_resolved.exists) {
-                ctx.failed(action, audit_path, "file_exists");
+                ctx.failed("rename", audit_path, "file_exists");
                 return error_with_code(drogon::k409Conflict, "file exists", "file_exists");
             }
-            // 7. 状态门：仅 writable。
+            // 6. 状态门：仅 writable。
             if (!writable) {
-                ctx.failed(action, audit_path, "strategy_read_only");
+                ctx.failed("rename", audit_path, "strategy_read_only");
                 return error_with_code(drogon::k409Conflict, "strategy read only",
                                        "strategy_read_only");
             }
-            // 8. 受保护路径 / 含登记路径目录需 confirm。
+            // 7. 受保护登记集合（源或目标任一命中；含作为登记路径祖先的目录）需 confirm。
             const auto registered = collect_registered_paths(snapshot, configs_dir);
             std::error_code dir_ec;
             const bool from_is_dir = std::filesystem::is_directory(from_norm, dir_ec);
             const bool protected_from =
                 workspace_path_protected(registered, from_norm, from_is_dir);
-            const bool protected_to =
-                workspace_path_protected(registered, to_norm, /*ancestor_of_registered=*/false);
+            const bool protected_to = workspace_path_protected(registered, to_norm, from_is_dir);
             if ((protected_from || protected_to) && !confirm) {
-                ctx.failed(action, audit_path, "confirmation_required");
+                ctx.failed("rename", audit_path, "confirmation_required");
                 return error_with_code(drogon::k409Conflict, "confirmation required",
                                        "confirmation_required");
             }
             std::error_code ec;
             std::filesystem::rename(from_norm, to_norm, ec);
             if (ec) {
-                ctx.failed(action, audit_path, "write_failed");
+                ctx.failed("rename", audit_path, "write_failed");
                 SPDLOG_ERROR(
-                    "strategy file move failed | strategy={} from=\"{}\" to=\"{}\" "
+                    "strategy file rename failed | strategy={} from=\"{}\" to=\"{}\" "
                     "error=\"{}\"",
                     strategy_id, from_norm.string(), to_norm.string(), ec.message());
                 return error_with_code(drogon::k500InternalServerError, "file write failed",
@@ -2997,14 +2974,13 @@ void StrategyCtrl::move_workspace_file(
                     }
                 }
             }
-            ctx.ok(action, audit_path, audit_size, audit_sha);
-            SPDLOG_INFO("strategy file moved | strategy={} from=\"{}\" to=\"{}\"", strategy_id,
+            ctx.ok("rename", audit_path, audit_size, audit_sha);
+            SPDLOG_INFO("strategy file renamed | strategy={} from=\"{}\" to=\"{}\"", strategy_id,
                         from_norm.string(), to_norm.string());
-            return json_response(
-                drogon::k200OK,
-                nlohmann::json{{"ok", true}, {"from", *from_valid}, {"to", *to_valid}});
+            return json_response(drogon::k200OK,
+                                 nlohmann::json{{"ok", true}, {"path", target_path}});
         },
-        std::move(callback), ctx.pool_failure(action, to));
+        std::move(callback), ctx.pool_failure("rename", early_audit_path));
 }
 
 void StrategyCtrl::delete_workspace_file(

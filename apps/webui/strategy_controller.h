@@ -140,8 +140,8 @@ public:
     ADD_METHOD_TO(StrategyCtrl::create_workspace_file,
                   "/api/strategies/{1}/files/create",
                   drogon::Post);
-    ADD_METHOD_TO(StrategyCtrl::move_workspace_file,
-                  "/api/strategies/{1}/files/move",
+    ADD_METHOD_TO(StrategyCtrl::rename_workspace_file,
+                  "/api/strategies/{1}/files/rename",
                   drogon::Post);
     ADD_METHOD_TO(StrategyCtrl::delete_workspace_file,
                   "/api/strategies/{1}/files/delete",
@@ -221,9 +221,9 @@ public:
     void create_workspace_file(const drogon::HttpRequestPtr& req,
                                std::function<void(const drogon::HttpResponsePtr&)>&& callback,
                                const std::string& id);
-    void move_workspace_file(const drogon::HttpRequestPtr& req,
-                             std::function<void(const drogon::HttpResponsePtr&)>&& callback,
-                             const std::string& id);
+    void rename_workspace_file(const drogon::HttpRequestPtr& req,
+                               std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+                               const std::string& id);
     void delete_workspace_file(const drogon::HttpRequestPtr& req,
                                std::function<void(const drogon::HttpResponsePtr&)>&& callback,
                                const std::string& id);
