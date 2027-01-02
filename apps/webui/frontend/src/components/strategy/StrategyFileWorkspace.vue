@@ -1096,14 +1096,15 @@ onBeforeUnmount(() => {
             </button>
           </div>
           <div class="strategy-file-workspace__controls">
-            <input
-              v-model="filter"
-              type="search"
-              class="strategy-file-workspace__filter ds-input"
-              placeholder="过滤文件"
-              aria-label="过滤文件"
-              data-test="strategy-file-filter"
-            />
+            <div class="ds-input strategy-file-workspace__filter">
+              <input
+                v-model="filter"
+                type="search"
+                placeholder="过滤文件"
+                aria-label="过滤文件"
+                data-test="strategy-file-filter"
+              />
+            </div>
             <label class="strategy-file-workspace__hidden-toggle">
               <input
                 type="checkbox"
@@ -1298,15 +1299,16 @@ onBeforeUnmount(() => {
           <label class="strategy-file-workspace__action-label" for="strategy-file-create-path">
             根相对路径
           </label>
-          <input
-            id="strategy-file-create-path"
-            ref="createInputEl"
-            v-model="createPath"
-            type="text"
-            class="ds-input strategy-file-workspace__action-input"
-            :placeholder="createDialog.kind === 'directory' ? 'dir/name' : 'name'"
-            data-test="strategy-file-create-input"
-          />
+          <div class="ds-input strategy-file-workspace__action-input">
+            <input
+              id="strategy-file-create-path"
+              ref="createInputEl"
+              v-model="createPath"
+              type="text"
+              :placeholder="createDialog.kind === 'directory' ? 'dir/name' : 'name'"
+              data-test="strategy-file-create-input"
+            />
+          </div>
           <div class="strategy-file-workspace__action-actions">
             <button
               type="button"
@@ -1351,15 +1353,16 @@ onBeforeUnmount(() => {
           <label class="strategy-file-workspace__action-label" for="strategy-file-upload-target">
             目标路径（根相对）
           </label>
-          <input
-            id="strategy-file-upload-target"
-            ref="uploadTargetEl"
-            v-model="uploadTarget"
-            type="text"
-            class="ds-input strategy-file-workspace__action-input"
-            placeholder="dir/name"
-            data-test="strategy-file-upload-target"
-          />
+          <div class="ds-input strategy-file-workspace__action-input">
+            <input
+              id="strategy-file-upload-target"
+              ref="uploadTargetEl"
+              v-model="uploadTarget"
+              type="text"
+              placeholder="dir/name"
+              data-test="strategy-file-upload-target"
+            />
+          </div>
           <div class="strategy-file-workspace__action-actions">
             <button
               type="button"
@@ -1396,14 +1399,15 @@ onBeforeUnmount(() => {
           <label class="strategy-file-workspace__action-label" for="strategy-file-move-target">
             目标路径（根相对）
           </label>
-          <input
-            id="strategy-file-move-target"
-            ref="moveInputEl"
-            v-model="moveTarget"
-            type="text"
-            class="ds-input strategy-file-workspace__action-input"
-            data-test="strategy-file-move-target"
-          />
+          <div class="ds-input strategy-file-workspace__action-input">
+            <input
+              id="strategy-file-move-target"
+              ref="moveInputEl"
+              v-model="moveTarget"
+              type="text"
+              data-test="strategy-file-move-target"
+            />
+          </div>
           <div class="strategy-file-workspace__action-actions">
             <button
               type="button"
@@ -1441,15 +1445,16 @@ onBeforeUnmount(() => {
           <label class="strategy-file-workspace__action-label" for="strategy-file-restore-target">
             目标路径（留空恢复原路径）
           </label>
-          <input
-            id="strategy-file-restore-target"
-            ref="restoreInputEl"
-            v-model="restoreTarget"
-            type="text"
-            class="ds-input strategy-file-workspace__action-input"
-            placeholder="留空恢复原路径"
-            data-test="strategy-file-restore-target"
-          />
+          <div class="ds-input strategy-file-workspace__action-input">
+            <input
+              id="strategy-file-restore-target"
+              ref="restoreInputEl"
+              v-model="restoreTarget"
+              type="text"
+              placeholder="留空恢复原路径"
+              data-test="strategy-file-restore-target"
+            />
+          </div>
           <div class="strategy-file-workspace__action-actions">
             <button
               type="button"

@@ -680,6 +680,14 @@
   font: inherit;
 }
 
+/* #1376：持仓账户筛选触发器在触摸设备上补 44px 命中区（桌面保持紧凑行内触发） */
+@media (pointer: coarse) {
+  .dashboard-pos-filter__trigger {
+    min-height: 44px;
+    height: auto;
+  }
+}
+
 /* 面板内表格（原内联：内容自适应宽度 + 不换行 + 自动布局 + 至少占满容器） */
 .dashboard-panel__table {
   min-width: 100%;

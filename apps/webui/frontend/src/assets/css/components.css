@@ -449,10 +449,7 @@ pre {
   .ds-link-btn { min-height: 44px; min-width: 44px; }
   .ds-tab { min-height: 44px; }
   .ds-menu__item,
-  .ds-dropdown__item,
   .ds-pagination__item { min-height: 44px; height: auto; }
-  .ds-input,
-  .ds-select { min-height: 44px; height: auto; }
   .ds-check,
   .ds-radio { min-height: 44px; }
   /* #850：开关（标准 36×20 / sm 28×16）比清单里其它控件窄——直接 min-height: 44px
@@ -505,10 +502,10 @@ pre {
     @supports not selector(:has(*)) {
       .ds-input:focus-within { outline: var(--border-width-focus) solid var(--border-focus); outline-offset: var(--spacer-2); }
     }
-    /* #1373：文本选中方案 B（灰阶）——.ds-input 内层 input 与裸 input.ds-input 都消费
-       同一对 --selection-* token（旧 --bg-base-tertiary 在浅色下几乎不可见）。 */
+    /* #1373：文本选中方案 B（灰阶）——.ds-input 内层 input 消费同一对 --selection-* token
+       （旧 --bg-base-tertiary 在浅色下几乎不可见）。#1376 起 .ds-input 只挂包裹层，
+       不再有裸 input.ds-input，孤儿选择器一并删除。 */
     .ds-input input::selection { background: var(--selection-bg); color: var(--selection-fg); }
-    input.ds-input::selection { background: var(--selection-bg); color: var(--selection-fg); }
     .ds-input input[type="number"] { appearance: textfield; -moz-appearance: textfield; }
     .ds-input input[type="number"]::-webkit-outer-spin-button,
     .ds-input input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
@@ -517,6 +514,10 @@ pre {
     .ds-input input[type="password"]::-ms-clear { display: none; }
     .ds-input input::placeholder { color: var(--text-tertiary); }
     .ds-input input:disabled { color: var(--text-disabled); cursor: not-allowed; }
+    /* #1376：包裹层随内层 disabled 呈现禁用外观（旧浏览器不支持 :has 时保持现状） */
+    @supports selector(:has(*)) {
+      .ds-input:has(input:disabled) { background: var(--bg-base-secondary); color: var(--text-disabled); cursor: not-allowed; }
+    }
     .ds-input.is-error { border-color: var(--status-error-default); }
     .ds-input.is-disabled { background: var(--bg-base-secondary); color: var(--text-disabled); cursor: not-allowed; }
     .ds-input__icon { color: var(--icon-secondary); display: inline-flex; align-items: center; }
@@ -541,7 +542,9 @@ pre {
       font: inherit; font-size: var(--body-base-font-size); cursor: pointer;
       transition: border-color .12s ease, background .12s ease;
     }
-    .ds-dropdown__trigger:hover { border-color: var(--border-neutral-l2); }
+    @media (hover: hover) {
+      .ds-dropdown__trigger:hover { border-color: var(--border-neutral-l2); }
+    }
     .ds-dropdown__trigger:focus { border-color: var(--border-neutral-l2); }
     .ds-dropdown__trigger-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .ds-dropdown__trigger-dot {
@@ -567,10 +570,12 @@ pre {
       font-size: var(--body-sm-font-size); line-height: var(--body-sm-line-height);
       transition: background .12s ease;
     }
-    .ds-dropdown__item:hover { background: var(--bg-overlay-l2); }
     /* 不可选条目（仍有展示价值，如「为什么这个账户不可用」）：保留可读性、禁止交互 */
     .ds-dropdown__item[disabled] { opacity: .55; cursor: not-allowed; }
-    .ds-dropdown__item[disabled]:hover { background: transparent; }
+    @media (hover: hover) {
+      .ds-dropdown__item:hover { background: var(--bg-overlay-l2); }
+      .ds-dropdown__item[disabled]:hover { background: transparent; }
+    }
     .ds-dropdown__item-dot {
       width: 8px; height: 8px; border-radius: var(--radius-full);
       flex-shrink: 0; display: inline-block;
@@ -608,6 +613,7 @@ pre {
     .ds-textarea { width: 100%; min-height: 96px; padding: var(--spacer-8) var(--spacer-12); background: var(--bg-base-default); border: 1px solid var(--border-neutral-l1); border-radius: var(--radius-8); color: var(--text-default); font-family: var(--body-base-font-family); font-size: var(--body-base-font-size); line-height: var(--body-base-line-height); resize: none; }
     .ds-textarea:focus { border-color: var(--border-contrast); background: var(--bg-base-default); }
     .ds-textarea.is-error { border-color: var(--status-error-default); }
+    .ds-textarea:disabled { background: var(--bg-base-secondary); color: var(--text-disabled); cursor: not-allowed; }
     .ds-textarea::selection { background: var(--selection-bg); color: var(--selection-fg); }
     .ds-slider { -webkit-appearance: none; appearance: none; width: 100%; height: 4px; background: var(--bg-overlay-l3); border-radius: var(--radius-full); }
     .ds-slider--progress { background: var(--bg-overlay-l3); }
@@ -707,7 +713,9 @@ pre {
       font: inherit; font-size: var(--body-base-font-size); cursor: pointer;
       transition: border-color .12s ease, background .12s ease;
     }
-    .ds-datepicker__trigger:hover { border-color: var(--border-neutral-l2); }
+    @media (hover: hover) {
+      .ds-datepicker__trigger:hover { border-color: var(--border-neutral-l2); }
+    }
     .ds-datepicker__trigger:focus { border-color: var(--border-neutral-l2); }
     .ds-datepicker.is-open .ds-datepicker__trigger { border-color: var(--border-neutral-l3); }
     .ds-datepicker__trigger-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; font-variant-numeric: tabular-nums; }
@@ -739,7 +747,9 @@ pre {
       background: transparent; color: var(--icon-secondary); cursor: pointer;
       transition: background .12s ease, color .12s ease;
     }
-    .ds-datepicker__nav:hover { background: var(--bg-overlay-l2); color: var(--icon-default); }
+    @media (hover: hover) {
+      .ds-datepicker__nav:hover { background: var(--bg-overlay-l2); color: var(--icon-default); }
+    }
     .ds-datepicker__month {
       font-size: var(--body-sm-font-size); font-weight: var(--font-weight-strong);
       color: var(--text-default); user-select: none; font-variant-numeric: tabular-nums;
@@ -762,13 +772,17 @@ pre {
       font-size: var(--body-sm-font-size); cursor: pointer; user-select: none;
       font-variant-numeric: tabular-nums; transition: background .12s ease, border-color .12s ease;
     }
-    .ds-datepicker__day:hover { background: var(--bg-overlay-l2); }
+    @media (hover: hover) {
+      .ds-datepicker__day:hover { background: var(--bg-overlay-l2); }
+    }
     .ds-datepicker__day.is-outside { color: var(--text-tertiary); }
     .ds-datepicker__day.is-today { border-color: var(--border-neutral-l3); }
     .ds-datepicker__day.is-selected {
       background: var(--bg-brand); color: var(--text-onbrand); border-color: var(--bg-brand);
     }
-    .ds-datepicker__day.is-selected:hover { background: var(--bg-brand-hover); }
+    @media (hover: hover) {
+      .ds-datepicker__day.is-selected:hover { background: var(--bg-brand-hover); }
+    }
     .ds-datepicker.is-disabled { opacity: 0.6; cursor: not-allowed; }
     .ds-datepicker.is-disabled .ds-datepicker__trigger { cursor: not-allowed; background: var(--bg-base-secondary); color: var(--text-disabled); }
     .tag-field { display: flex; align-items: center; flex-wrap: wrap; gap: var(--spacer-6); min-height: 32px; padding: var(--spacer-4) var(--spacer-8); border: 1px solid var(--border-neutral-l1); border-radius: var(--radius-8); background: var(--bg-base-default); }
@@ -1081,4 +1095,25 @@ pre {
     transition-duration: 0.01ms !important;
     animation-duration: 0.01ms !important;
   }
+}
+
+/* ═══ #1376 控件族（输入/选择/文本域/下拉/日期时间）coarse 44px 命中区 ═══
+   必须位于文件末尾（#1119 块之后）：旧块在表单基础规则之前，`.ds-input` / `.ds-select`
+   同特异性被后写的 `min-height: 32px` 按源序压掉，等于空转。触发器和项此前只有桌面高度，
+   这里一并补 44px 命中区；datepicker 日格列宽受 7 列网格限制，只加 min-height。
+   `.ds-sync-select__trigger/__item` 与 `.ds-timepicker__trigger/__item` 的基础规则在各自
+   scoped SFC 里（本文件重写它们的 height 会与 scoped height 冲突，dz/no-global-ds-shadow），
+   故这四类只写 `min-height: 44px`——min-height 胜出即 44px 命中区，不碰 height。 */
+@media (pointer: coarse) {
+  .ds-input,
+  .ds-select { min-height: 44px; height: auto; }
+  .ds-dropdown__trigger,
+  .ds-datepicker__trigger { min-height: 44px; height: auto; }
+  .ds-sync-select__trigger,
+  .ds-timepicker__trigger { min-height: 44px; }
+  .ds-dropdown__item,
+  .ds-datepicker__day { min-height: 44px; height: auto; }
+  .ds-sync-select__item,
+  .ds-timepicker__item { min-height: 44px; }
+  .ds-datepicker__nav { min-width: 44px; min-height: 44px; }
 }

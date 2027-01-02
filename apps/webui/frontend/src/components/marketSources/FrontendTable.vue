@@ -225,15 +225,16 @@ function onFrontendAddressBlur(
             </td>
             <!-- F-C2: 地址可编辑, 失焦且值改变才下发 -->
             <td :style="columnWidths.columnWidthStyle(addressColumn)">
-              <input
-                class="fe-address-input"
-                type="text"
-                :value="fe.address"
-                :disabled="!isStateIdle(src.process_state, src.loginState) || src.frontendEditPending"
-                :title="!isStateIdle(src.process_state, src.loginState) ? '需在未登录状态下操作' : ''"
-                :aria-label="`前置地址 ${fe.address}`"
-                @blur="onFrontendAddressBlur(src.id, broker.name, fe.address, $event)"
-              >
+              <div class="ds-input fe-address-input">
+                <input
+                  type="text"
+                  :value="fe.address"
+                  :disabled="!isStateIdle(src.process_state, src.loginState) || src.frontendEditPending"
+                  :title="!isStateIdle(src.process_state, src.loginState) ? '需在未登录状态下操作' : ''"
+                  :aria-label="`前置地址 ${fe.address}`"
+                  @blur="onFrontendAddressBlur(src.id, broker.name, fe.address, $event)"
+                >
+              </div>
             </td>
             <td
               :style="columnWidths.columnWidthStyle(labelColumn)"
@@ -359,41 +360,18 @@ function onFrontendAddressBlur(
 .confirm-message { color: var(--text-default); }
 .confirm-message__code { font-weight: var(--font-weight-medium); }
 
-/* Frontend address inline-edit input */
+/* Frontend address inline-edit input：皮肤与 hover/focus/disabled 交互由共享 .ds-input
+   及全站 :focus-visible 环接管，本地只留几何/排版 hook */
 .fe-address-input {
   width: 100%;
-  border: 1px solid transparent;
-  background: transparent;
+  height: 24px;
+  min-height: 24px;
   padding: var(--spacer-2) var(--spacer-6);
   border-radius: var(--radius-4);
   font-family: var(--code-editor-font-family);
   font-variant-numeric: tabular-nums;
   font-size: var(--body-sm-font-size);
-  color: var(--text-default);
-  transition: border-color 0.1s ease, background 0.1s ease;
-}
-
-.fe-address-input:disabled {
-  cursor: not-allowed;
-  opacity: 0.7;
-}
-
-.fe-address-input:hover:not(:disabled) {
-  border-color: var(--border-neutral-l2);
-}
-
-/* 行内编辑：键盘焦点由全站 :focus-visible 环负责（#332）；这里只保留「鼠标点进来也
-   看得出在编辑」的边框/底色反馈（:focus 而非 :focus-visible，不改点击观感）。
-   #332 顺带修掉这里一处悬空 token：`--border-focus-l1` 从未定义、落到 fallback 的
-   **绿色**（与全站焦点语言不一致，也和第 6 行「焦点语汇统一」的目标冲突）。
-   改走 DESIGN.md「Inputs / Fields」那一条：边框步进到 --border-neutral-l3。
-   另一处 `--bg-base-primary` 同样从未定义（解析结果 = transparent），本就与静止态同色，
-   删掉即可 —— 改成任何实色都会违反同一条 DESIGN 规则「聚焦时底色不变」。 */
-.fe-address-input:focus:not(:disabled) {
-  border-color: var(--border-neutral-l3);
-  /* 底色不变：DESIGN.md「Inputs / Fields」明写聚焦时 ground 不动（否则打字时闪一下）。
-     原先这里写 var(--bg-base-primary)（从未定义 → 解析成 transparent = 与静止态同色），
-     若改成 --bg-base-default 反而会在卡片底上闪出一块不透明白格，故直接不写这条。 */
+  line-height: var(--body-sm-line-height);
 }
 
 /* Dialog form */
@@ -424,4 +402,8 @@ function onFrontendAddressBlur(
 }
 
 /* Spinner: 复用全局 components.css 的 .ds-btn__spinner（P4 T4 去重复，统一 14px） */
+
+@media (pointer: coarse) {
+  .fe-address-input { min-height: 44px; height: auto; }
+}
 </style>

@@ -20,7 +20,9 @@ import { LEVEL_COLORS } from '@/composables/useLogLevelColors'
 //   1. 选中 token：theme.css 三段 --selection-bg 字面值正确、--selection-fg 是
 //      var(--text-default) 别名（三段同值，L1 拍板：不改 tokenContrast 的 SCOPES 口径，
 //      所以别名在三段各写一次，随 --text-default 在三段各自的字面值翻转）；
-//   2. 选中规则：components.css 的全局 ::selection 与三个输入面规则都消费同一对 token；
+//   2. 选中规则：components.css 的全局 ::selection 与两个输入面规则（`.ds-input` 内层
+//      input / `.ds-textarea`；#1376 起 `.ds-input` 只挂包裹层，裸 input.ds-input 已删除）
+//      都消费同一对 token；
 //      **全仓**任何 ::selection 规则都不得残留 --bg-base-tertiary / 硬编码颜色 / 浏览器默认蓝；
 //   3. 日志色板：design-tokens.css :root（浅色）与 theme.css .dark/system（深色）八个
 //      --log-* token 逐值等于 GitHub Light/Dark Default（primer/github-vscode-theme, MIT），
@@ -198,7 +200,6 @@ describe('#1373 文本选中方案 B：::selection 规则', () => {
 
   it.each([
     '.ds-input input::selection',
-    'input.ds-input::selection',
     '.ds-textarea::selection',
   ])('%s 规则存在且消费同一对选中 token', (selector) => {
     const rules = rulesWithSelector(componentsRoot, selector)
@@ -210,9 +211,16 @@ describe('#1373 文本选中方案 B：::selection 规则', () => {
     expect(declOf(rule, 'background')).not.toContain('--bg-base-tertiary')
   })
 
+  it('#1376 起不再有裸 input.ds-input：孤儿选择器 input.ds-input::selection 已删除', () => {
+    expect(rulesWithSelector(componentsRoot, 'input.ds-input::selection')).toEqual([])
+    expect(readFileSync(componentsPath, 'utf8')).not.toContain('input.ds-input::selection')
+  })
+
   it('全仓 CSS/.vue 任何 ::selection 规则都不得残留 --bg-base-tertiary 或硬编码颜色', () => {
     const decls = collectSelectionDecls()
-    expect(decls.length, '没有扫到任何 ::selection 声明，扫描逻辑已失效').toBeGreaterThanOrEqual(8)
+    // #1376 删除裸 input.ds-input::selection（2 条声明）后全仓剩 6 条 ::selection 声明，
+    // 门槛随之下调；低于 6 说明扫描逻辑空转（或规则被删漏守卫）。
+    expect(decls.length, '没有扫到任何 ::selection 声明，扫描逻辑已失效').toBeGreaterThanOrEqual(6)
     const offenders = decls
       .map((d) => {
         const problem = selectionDeclProblem(d)

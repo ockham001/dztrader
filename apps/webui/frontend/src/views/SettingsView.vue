@@ -201,12 +201,16 @@ async function saveWebui(): Promise<void> {
         <div v-for="[time, pt] in preloadEntries" :key="time" class="cfg-row preload-row">
           <span class="cfg-label preload-time">{{ time }}</span>
           <label class="preload-field" :for="fieldId(`preload-${time}-pages`)">页
-            <input :id="fieldId(`preload-${time}-pages`)" class="shm-num-input" type="number" :value="pt.pages"
-              :disabled="store.eventShmPending" @blur="onPreloadBlur(time, 'pages', $event)">
+            <span class="ds-input shm-num-input">
+              <input :id="fieldId(`preload-${time}-pages`)" type="number" :value="pt.pages"
+                :disabled="store.eventShmPending" @blur="onPreloadBlur(time, 'pages', $event)">
+            </span>
           </label>
           <label class="preload-field" :for="fieldId(`preload-${time}-bytes`)">字节
-            <input :id="fieldId(`preload-${time}-bytes`)" class="shm-num-input" type="number" :value="pt.bytes"
-              :disabled="store.eventShmPending" @blur="onPreloadBlur(time, 'bytes', $event)">
+            <span class="ds-input shm-num-input">
+              <input :id="fieldId(`preload-${time}-bytes`)" type="number" :value="pt.bytes"
+                :disabled="store.eventShmPending" @blur="onPreloadBlur(time, 'bytes', $event)">
+            </span>
           </label>
           <button
             class="ds-btn ds-btn--tertiary ds-btn--sm ds-btn--icon ds-btn--danger-icon settings-view__row-end"
@@ -378,14 +382,21 @@ async function saveWebui(): Promise<void> {
   color: var(--text-tertiary);
 }
 
+/* SHM 内联数值输入（#1376）：皮肤与交互由共享 .ds-input 接管，本地类只做几何/排版 hook
+   （72px 紧凑数值字段、等宽数字）；触屏命中区见下方 coarse 覆盖。 */
 .shm-num-input {
-  width: 72px; padding: var(--spacer-1) var(--spacer-4); font-size: var(--body-sm-font-size);
-  font-family: var(--code-editor-font-family); font-variant-numeric: tabular-nums;
-  color: var(--text-secondary); background: transparent;
-  border: 1px solid transparent; border-radius: var(--radius-4);
+  display: inline-flex;
+  vertical-align: middle;
+  width: 72px;
+  height: 22px;
+  min-height: 22px;
+  padding: 0 var(--spacer-4);
+  border-radius: var(--radius-4);
+  font-family: var(--code-editor-font-family);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--body-sm-font-size);
+  line-height: var(--body-sm-line-height);
 }
-.shm-num-input:focus { border-color: var(--border-neutral-l1); background: var(--bg-base-secondary); }
-.shm-num-input:disabled { opacity: 0.6; }
 
 /* 添加预加载点对话框 */
 .dialog-form { display: flex; flex-direction: column; gap: var(--spacer-12); }
@@ -433,5 +444,10 @@ async function saveWebui(): Promise<void> {
   margin: 0;
   color: var(--text-tertiary);
   font-size: var(--body-sm-font-size);
+}
+
+/* #1376：触屏（pointer: coarse）下紧凑数值字段恢复 44px 命中区。 */
+@media (pointer: coarse) {
+  .shm-num-input { min-height: 44px; height: auto; }
 }
 </style>

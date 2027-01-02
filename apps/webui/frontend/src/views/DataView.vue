@@ -1083,83 +1083,93 @@ onBeforeUnmount(() => {
                      承担（#1230 起不再渲染独立占行的 hint；不做本地时区换算） -->
                 <template v-if="isDateColumn(column)">
                   <span class="data-view__filter-dates">
-                    <input
-                      class="data-view__filter-input"
-                      type="text"
-                      :placeholder="dateFilterPlaceholder(column)"
-                      :title="dateFilterTitle(column)"
-                      :data-test="`data-filter-date-start-${column.name}`"
-                      :aria-label="dateFilterLabel(column, '起始')"
-                      :value="filterInputFor(column).low"
-                      @input="handleFilterFieldInput(column, 'low', $event)"
-                      @keydown.enter.prevent="handleFilterCommitNow(column)"
-                    >
-                    <input
-                      class="data-view__filter-input"
-                      type="text"
-                      :placeholder="dateFilterPlaceholder(column)"
-                      :title="dateFilterTitle(column)"
-                      :data-test="`data-filter-date-end-${column.name}`"
-                      :aria-label="dateFilterLabel(column, '结束')"
-                      :value="filterInputFor(column).high"
-                      @input="handleFilterFieldInput(column, 'high', $event)"
-                      @keydown.enter.prevent="handleFilterCommitNow(column)"
-                    >
+                    <span class="ds-input data-view__filter-input">
+                      <input
+                        type="text"
+                        :placeholder="dateFilterPlaceholder(column)"
+                        :title="dateFilterTitle(column)"
+                        :data-test="`data-filter-date-start-${column.name}`"
+                        :aria-label="dateFilterLabel(column, '起始')"
+                        :value="filterInputFor(column).low"
+                        @input="handleFilterFieldInput(column, 'low', $event)"
+                        @keydown.enter.prevent="handleFilterCommitNow(column)"
+                      >
+                    </span>
+                    <span class="ds-input data-view__filter-input">
+                      <input
+                        type="text"
+                        :placeholder="dateFilterPlaceholder(column)"
+                        :title="dateFilterTitle(column)"
+                        :data-test="`data-filter-date-end-${column.name}`"
+                        :aria-label="dateFilterLabel(column, '结束')"
+                        :value="filterInputFor(column).high"
+                        @input="handleFilterFieldInput(column, 'high', $event)"
+                        @keydown.enter.prevent="handleFilterCommitNow(column)"
+                      >
+                    </span>
                   </span>
                 </template>
 
                 <template v-else>
-                  <select
-                    class="data-view__filter-select"
-                    :data-test="`data-filter-op-${column.name}`"
-                    :value="filterInputFor(column).op"
-                    :aria-label="`${column.name} 过滤运算符`"
-                    @change="handleOperatorChange(column, $event)"
-                  >
-                    <option
-                      v-for="operator in operatorOptions(column)"
-                      :key="operator.value"
-                      :value="operator.value"
-                    >{{ operator.label }}</option>
-                  </select>
+                  <div class="ds-select-wrap data-view__filter-select">
+                    <select
+                      class="ds-select"
+                      :data-test="`data-filter-op-${column.name}`"
+                      :value="filterInputFor(column).op"
+                      :aria-label="`${column.name} 过滤运算符`"
+                      @change="handleOperatorChange(column, $event)"
+                    >
+                      <option
+                        v-for="operator in operatorOptions(column)"
+                        :key="operator.value"
+                        :value="operator.value"
+                      >{{ operator.label }}</option>
+                    </select>
+                    <Icon name="chevron_down_large" :size="12" class="ds-select__icon" />
+                  </div>
 
                   <!-- between：两个输入框；is_null 不渲染输入框（契约 rest §2.11.3） -->
                   <span v-if="filterInputFor(column).op === 'between'" class="data-view__filter-range">
+                    <span class="ds-input data-view__filter-input">
+                      <input
+                        type="text"
+                        inputmode="decimal"
+                        placeholder="下限"
+                        :data-test="`data-filter-low-${column.name}`"
+                        :aria-label="`${column.name} 过滤下限`"
+                        :value="filterInputFor(column).low"
+                        @input="handleFilterFieldInput(column, 'low', $event)"
+                        @keydown.enter.prevent="handleFilterCommitNow(column)"
+                      >
+                    </span>
+                    <span class="ds-input data-view__filter-input">
+                      <input
+                        type="text"
+                        inputmode="decimal"
+                        placeholder="上限"
+                        :data-test="`data-filter-high-${column.name}`"
+                        :aria-label="`${column.name} 过滤上限`"
+                        :value="filterInputFor(column).high"
+                        @input="handleFilterFieldInput(column, 'high', $event)"
+                        @keydown.enter.prevent="handleFilterCommitNow(column)"
+                      >
+                    </span>
+                  </span>
+                  <span
+                    v-else-if="filterInputFor(column).op !== 'is_null'"
+                    class="ds-input data-view__filter-input"
+                  >
                     <input
-                      class="data-view__filter-input"
                       type="text"
-                      inputmode="decimal"
-                      placeholder="下限"
-                      :data-test="`data-filter-low-${column.name}`"
-                      :aria-label="`${column.name} 过滤下限`"
-                      :value="filterInputFor(column).low"
-                      @input="handleFilterFieldInput(column, 'low', $event)"
-                      @keydown.enter.prevent="handleFilterCommitNow(column)"
-                    >
-                    <input
-                      class="data-view__filter-input"
-                      type="text"
-                      inputmode="decimal"
-                      placeholder="上限"
-                      :data-test="`data-filter-high-${column.name}`"
-                      :aria-label="`${column.name} 过滤上限`"
-                      :value="filterInputFor(column).high"
-                      @input="handleFilterFieldInput(column, 'high', $event)"
+                      :inputmode="isNumericColumn(column) ? 'decimal' : undefined"
+                      placeholder="过滤"
+                      :data-test="`data-filter-input-${column.name}`"
+                      :aria-label="`${column.name} 过滤值`"
+                      :value="filterInputFor(column).value"
+                      @input="handleFilterFieldInput(column, 'value', $event)"
                       @keydown.enter.prevent="handleFilterCommitNow(column)"
                     >
                   </span>
-                  <input
-                    v-else-if="filterInputFor(column).op !== 'is_null'"
-                    class="data-view__filter-input"
-                    type="text"
-                    :inputmode="isNumericColumn(column) ? 'decimal' : undefined"
-                    placeholder="过滤"
-                    :data-test="`data-filter-input-${column.name}`"
-                    :aria-label="`${column.name} 过滤值`"
-                    :value="filterInputFor(column).value"
-                    @input="handleFilterFieldInput(column, 'value', $event)"
-                    @keydown.enter.prevent="handleFilterCommitNow(column)"
-                  >
                 </template>
               </div>
             </div>
@@ -1646,41 +1656,45 @@ onBeforeUnmount(() => {
   gap: var(--spacer-4);
 }
 
-/* 日期列（#1074）：起始 / 结束上下两行；输入外观沿用 .data-view__filter-input。
-   基类输入 `flex: 0 0 auto`（#1230），列向 flex 下不被拉伸也不塌缩，保持 24px 高。 */
+/* 日期列（#1074）：起始 / 结束上下两行；外观/交互由共享 .ds-input 接管，
+   本地类只做几何 hook。基类包装层 `flex: 0 0 auto`（#1230），列向 flex 下
+   不被拉伸也不塌缩，保持 24px 高。 */
 .data-view__filter-dates {
   display: flex;
   flex-direction: column;
   gap: var(--spacer-4);
 }
 
+/* 过滤运算符选择器包装层（#1376）：宽度 hook；24px 紧凑几何落在内层 .ds-select 上，
+   下拉箭头靠右收紧到 4px。 */
 .data-view__filter-select {
   width: 100%;
-  height: 24px;
   min-width: 0;
-  padding: 0 var(--spacer-4);
-  border: 1px solid var(--border-neutral-l1);
+}
+
+.data-view__filter-select .ds-select {
+  height: 24px;
+  padding: 0 var(--spacer-20) 0 var(--spacer-4);
   border-radius: var(--radius-4);
-  background: var(--bg-overlay-l1);
-  color: var(--text-default);
-  font-family: var(--body-base-font-family);
   font-size: var(--body-xs-font-size);
   line-height: var(--body-xs-line-height);
 }
 
-/* 普通单值输入 / 日期输入固定在 24px 档，不在列向容器里 grow（#1230）；
+/* 下拉箭头在紧凑过滤列里贴近右边缘（共享 .ds-select__icon 默认 12px）。 */
+.data-view__filter-select .ds-select__icon {
+  right: var(--spacer-4);
+}
+
+/* 普通单值输入 / 日期输入的包装层固定在 24px 档，不在列向容器里 grow（#1230）；
    只有 `between` 横向范围容器内的两输入由下方规则均分宽度。 */
 .data-view__filter-input {
   flex: 0 0 auto;
   width: 100%;
   height: 24px;
+  min-height: 24px;
   min-width: 0;
   padding: 0 var(--spacer-8);
-  border: 1px solid var(--border-neutral-l1);
   border-radius: var(--radius-4);
-  background: var(--bg-overlay-l1);
-  color: var(--text-default);
-  font-family: var(--body-base-font-family);
   font-size: var(--body-xs-font-size);
   line-height: var(--body-xs-line-height);
 }
@@ -1795,5 +1809,11 @@ onBeforeUnmount(() => {
 .data-view__load-more-sentinel {
   width: 100%;
   height: 1px;
+}
+
+/* #1376：触屏（pointer: coarse）下紧凑过滤字段恢复 44px 命中区。 */
+@media (pointer: coarse) {
+  .data-view__filter-input,
+  .data-view__filter-select .ds-select { min-height: 44px; height: auto; }
 }
 </style>
