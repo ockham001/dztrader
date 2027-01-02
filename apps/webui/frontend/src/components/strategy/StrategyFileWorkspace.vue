@@ -14,6 +14,9 @@
  * 边界：文件管理写操作归 #1315（#1380 起改为同目录重命名 + 每行「⋯」菜单：文件 = 重命名 / 下载 / 删除，
  * 目录 = 重命名 / 删除；F2 在行聚焦时打开重命名；删除进回收站可恢复，受保护登记集合走强确认）、
  * 操作记录 / 回收站历史 / 恢复归 #1316（本组件只接文本保存与未保存确认的对话框）；
+ * #1381 起工具栏移到内容标题行右侧（图标按钮组 + 更多菜单，去掉与浮窗标题栏重复的标题）、
+ * 支持从本机拖入与粘贴上传（落点规则 / 整批预检 / 批量冲突对话框的替换与取消，受保护项仍强确认），
+ * 单文件上传对话框与拖入 / 粘贴共用 `strategyFileUpload.ts` 的同一批量上传引擎（不产生第二套实现）；
  * 状态门禁以服务端响应的 `state` / `editable` / `read_only_reason` 为准。
  * 切换策略由宿主以 `:key="strategyId"` 重挂载（本组件同时 watch strategyId 自重置）。
  */
@@ -25,8 +28,17 @@ import { useFocusTrap, type FocusTrapHandle } from '@/composables/useFocusTrap'
 import StrategyFileAuditPanel from '@/components/strategy/StrategyFileAuditPanel.vue'
 import StrategyFilePreview from '@/components/strategy/StrategyFilePreview.vue'
 import StrategyFileTrashPanel from '@/components/strategy/StrategyFileTrashPanel.vue'
+import Icon from '@/components/shared/Icon.vue'
 import MoreMenu, { type MoreMenuItem } from '@/components/shared/MoreMenu.vue'
 import { triggerStrategyFileDownload } from '@/components/strategy/strategyFileDownload'
+import {
+  findUploadConflict,
+  joinDirectoryPath,
+  parentDirectory,
+  type UploadBatchItem,
+  type UploadBatchOrigin,
+  type UploadConflictRow,
+} from '@/components/strategy/strategyFileUpload'
 import {
   entryIconName,
   StrategyFileIcon,
@@ -101,6 +113,26 @@ const uploadTarget = ref('')
 const uploadSubmitting = ref(false)
 const uploadDialogEl = ref<HTMLElement | null>(null)
 const uploadTargetEl = ref<HTMLInputElement | null>(null)
+// #1381 选中目录 / 拖入与粘贴 / 批量冲突对话框
+const selectedEntryPath = ref<string | null>(null)
+const dragOverDirectory = ref<string | null>(null)
+const isDragOver = ref(false)
+interface UploadBatch {
+  items: UploadBatchItem[]
+  origin: UploadBatchOrigin
+  nextIndex: number
+  succeeded: boolean
+  failed: boolean
+}
+interface ConflictDialogState {
+  items: UploadBatchItem[]
+  conflicts: UploadConflictRow[]
+  origin: UploadBatchOrigin
+  batch: UploadBatch
+}
+const conflictDialog = ref<ConflictDialogState | null>(null)
+const conflictDialogEl = ref<HTMLElement | null>(null)
+const conflictCancelEl = ref<HTMLButtonElement | null>(null)
 const renameDialog = ref<{ path: string; name: string; directory: string } | null>(null)
 const renameName = ref('')
 const renameSubmitting = ref(false)
@@ -109,6 +141,8 @@ const renameInputEl = ref<HTMLInputElement | null>(null)
 interface PendingConfirm {
   message: string
   run: () => Promise<void> | void
+  /** 取消时中止批次（#1381）；未提供时仅关闭确认框 */
+  cancel?: () => void
 }
 const pendingConfirm = ref<PendingConfirm | null>(null)
 const confirmDialogEl = ref<HTMLElement | null>(null)
@@ -129,11 +163,12 @@ const restoreSubmitting = ref(false)
 const restoreDialogEl = ref<HTMLElement | null>(null)
 const restoreInputEl = ref<HTMLInputElement | null>(null)
 
-type ActiveDialog = 'unsaved' | 'confirm' | 'create' | 'upload' | 'rename' | 'restore'
+type ActiveDialog = 'unsaved' | 'confirm' | 'conflict' | 'create' | 'upload' | 'rename' | 'restore'
 /** 任一时刻只渲染一个 modal 对话框：强确认 / 未保存优先，其次输入对话框（底层状态保留）。 */
 const visibleDialog = computed<ActiveDialog | null>(() => {
   if (pendingConfirm.value !== null) return 'confirm'
   if (pendingUnsaved.value !== null) return 'unsaved'
+  if (conflictDialog.value !== null) return 'conflict'
   if (createDialog.value !== null) return 'create'
   if (uploadDialog.value) return 'upload'
   if (renameDialog.value !== null) return 'rename'
@@ -143,6 +178,7 @@ const visibleDialog = computed<ActiveDialog | null>(() => {
 /** 操作类模态（输入 / 强确认）打开期间不让背景标签交互弹出第二层模态 */
 const operationDialogOpen = computed<boolean>(() => (
   pendingConfirm.value !== null
+  || conflictDialog.value !== null
   || createDialog.value !== null
   || uploadDialog.value
   || renameDialog.value !== null
@@ -176,6 +212,11 @@ const confirmTrap = useFocusTrap({
   container: confirmDialogEl,
   initialFocus: confirmCancelEl,
 })
+const conflictTrap = useFocusTrap({
+  active: computed(() => visibleDialog.value === 'conflict'),
+  container: conflictDialogEl,
+  initialFocus: conflictCancelEl,
+})
 const restoreTrap = useFocusTrap({
   active: computed(() => visibleDialog.value === 'restore'),
   container: restoreDialogEl,
@@ -186,6 +227,7 @@ const restoreTrap = useFocusTrap({
 const dialogClosers: Array<{ trap: FocusTrapHandle; close: () => void }> = [
   { trap: confirmTrap, close: cancelConfirm },
   { trap: unsavedTrap, close: cancelUnsaved },
+  { trap: conflictTrap, close: cancelConflictDialog },
   { trap: createTrap, close: closeCreateDialog },
   { trap: uploadTrap, close: closeUploadDialog },
   { trap: renameTrap, close: closeRenameDialog },
@@ -215,6 +257,40 @@ const stateLabel = computed<string>(() => {
   if (workspaceState.value === 'writable') return '可写'
   return ''
 })
+
+/** 当前选中项所在目录（无选中 = 根目录；选中文件 = 其父目录；#1381 落点规则） */
+const selectedDirectory = computed<string>(() => {
+  const selected = selectedEntryPath.value
+  if (!selected) return ''
+  const entry = findLoadedEntry(selected)
+  if (entry?.type === 'directory') return entry.path
+  return parentDirectory(selected)
+})
+
+/** 拖入落点（拖到目录行 → 该目录；否则选中目录；无选中 → 根目录） */
+const dropTargetDirectory = computed<string>(() => (
+  dragOverDirectory.value !== null ? dragOverDirectory.value : selectedDirectory.value
+))
+const dropTargetLabel = computed<string>(() => dropTargetDirectory.value || '根目录')
+
+const toolbarMenuItems = computed<MoreMenuItem[]>(() => [
+  {
+    key: 'audit',
+    label: activePanel.value === 'audit' ? '操作记录（已打开）' : '操作记录',
+    icon: 'history',
+    testId: 'strategy-file-action-audit',
+  },
+  {
+    key: 'trash',
+    label: activePanel.value === 'trash' ? '回收站 / 历史（已打开）' : '回收站 / 历史',
+    icon: 'Delete',
+    testId: 'strategy-file-action-trash',
+  },
+])
+
+function onToolbarMenuSelect(key: string): void {
+  if (key === 'audit' || key === 'trash') togglePanel(key)
+}
 
 const activeTab = computed<StrategyFileTab | null>(() => (
   tabs.value.find(tab => tab.key === activeTabKey.value) ?? null
@@ -310,6 +386,10 @@ function resetWorkspaceState(): void {
   for (const key of Object.keys(dirtyByTab)) delete dirtyByTab[key]
   pendingUnsaved.value = null
   operationError.value = ''
+  selectedEntryPath.value = null
+  dragOverDirectory.value = null
+  isDragOver.value = false
+  conflictDialog.value = null
   createDialog.value = null
   createPath.value = ''
   createSubmitting.value = false
@@ -399,6 +479,7 @@ function toggleDirectory(entry: StrategyWorkspaceEntry): void {
 }
 
 function onEntryClick(entry: StrategyWorkspaceEntry): void {
+  selectedEntryPath.value = entry.path
   if (entry.type === 'directory') {
     toggleDirectory(entry)
     return
@@ -614,6 +695,21 @@ function closeTabsUnderPath(path: string): void {
   }
 }
 
+/** 删除命中选中项或其祖先时清空选中（#1381 落点规则） */
+function clearSelectionUnderPath(path: string): void {
+  const selected = selectedEntryPath.value
+  if (!selected) return
+  if (selected === path || selected.startsWith(`${path}/`)) selectedEntryPath.value = null
+}
+
+/** 重命名命中选中项（或其祖先目录）时同步选中路径（#1381） */
+function renameSelectionPath(from: string, to: string): void {
+  const selected = selectedEntryPath.value
+  if (!selected) return
+  if (selected === from) selectedEntryPath.value = to
+  else if (selected.startsWith(`${from}/`)) selectedEntryPath.value = `${to}${selected.slice(from.length)}`
+}
+
 function confirmOk(): void {
   const pending = pendingConfirm.value
   if (!pending) return
@@ -622,12 +718,14 @@ function confirmOk(): void {
 }
 
 function cancelConfirm(): void {
+  const pending = pendingConfirm.value
   pendingConfirm.value = null
+  pending?.cancel?.()
 }
 
 // --- 新建空文件 / 目录（两态皆可）---
 function openCreateDialog(kind: CreateKind): void {
-  if (pendingUnsaved.value || pendingConfirm.value) return
+  if (pendingUnsaved.value || pendingConfirm.value || conflictDialog.value !== null) return
   closeUploadDialog()
   closeRenameDialog()
   closeRestoreDialog()
@@ -662,7 +760,7 @@ async function submitCreate(): Promise<void> {
   }
 }
 
-// --- 上传（新目标两态皆可；已存在 / 受保护目标先强确认；409 confirmation_required 再确认重试）---
+// --- 上传（#1381：单文件对话框与拖入 / 粘贴走同一批量引擎；冲突统一走冲突对话框）---
 function uploadOverwriteMessage(path: string, entry: StrategyWorkspaceEntry): string {
   if (isEntryExe(entry)) {
     return `将覆盖入口可执行文件「${path}」，可能影响策略启动；已有执行权限位将保留。`
@@ -677,7 +775,7 @@ function uploadOverwriteMessage(path: string, entry: StrategyWorkspaceEntry): st
 }
 
 function openUploadDialog(): void {
-  if (pendingUnsaved.value || pendingConfirm.value) return
+  if (pendingUnsaved.value || pendingConfirm.value || conflictDialog.value !== null) return
   closeCreateDialog()
   closeRenameDialog()
   closeRestoreDialog()
@@ -713,52 +811,241 @@ function submitUpload(): void {
     operationError.value = '请输入目标路径'
     return
   }
+  operationError.value = ''
   const existing = findLoadedEntry(path)
   if (workspaceState.value === 'read_only' && existing) {
     operationError.value = '只读状态不可覆盖已有文件'
     return
   }
+  const item: UploadBatchItem = { file, path, confirm: false }
   if (existing) {
+    openConflictDialog([item], [{ path, entry: existing }], 'dialog')
+    return
+  }
+  beginUploadBatch([item], 'dialog')
+}
+
+function beginUploadBatch(items: UploadBatchItem[], origin: UploadBatchOrigin): void {
+  if (uploadSubmitting.value) return
+  operationError.value = ''
+  const batch: UploadBatch = { items, origin, nextIndex: 0, succeeded: false, failed: false }
+  void continueUploadBatch(batch)
+}
+
+async function continueUploadBatch(batch: UploadBatch): Promise<void> {
+  uploadSubmitting.value = true
+  while (batch.nextIndex < batch.items.length) {
+    const index = batch.nextIndex
+    const item = batch.items[index]
+    try {
+      await strategiesApi.filesUpload(props.strategyId, item.path, item.file, item.confirm)
+      batch.succeeded = true
+      batch.nextIndex = index + 1
+    } catch (error) {
+      if (!item.confirm && error instanceof ApiError && error.body?.code === 'confirmation_required') {
+        item.confirm = true
+        uploadSubmitting.value = false
+        pendingConfirm.value = {
+          message: '该操作涉及受保护文件，需要确认后才能继续。',
+          run: async () => { await continueUploadBatch(batch) },
+          cancel: () => { void finishUploadBatch(batch) },
+        }
+        return
+      }
+      if (!item.confirm && error instanceof ApiError && error.body?.code === 'file_exists') {
+        uploadSubmitting.value = false
+        conflictDialog.value = {
+          items: batch.items,
+          conflicts: [{ path: item.path }],
+          origin: batch.origin,
+          batch,
+        }
+        return
+      }
+      showOperationError(error, 'upload')
+      batch.failed = true
+      batch.nextIndex = index + 1
+    }
+  }
+  await finishUploadBatch(batch)
+}
+
+async function finishUploadBatch(batch: UploadBatch): Promise<void> {
+  uploadSubmitting.value = false
+  if (batch.origin === 'dialog' && batch.succeeded && !batch.failed) closeUploadDialog()
+  if (batch.succeeded) {
+    await reloadTree()
+    if (activePanel.value === 'audit') void auditPanelRef.value?.refresh()
+  }
+}
+
+function openConflictDialog(
+  items: UploadBatchItem[],
+  conflicts: UploadConflictRow[],
+  origin: UploadBatchOrigin,
+): void {
+  const batch: UploadBatch = { items, origin, nextIndex: 0, succeeded: false, failed: false }
+  conflictDialog.value = { items, conflicts, origin, batch }
+}
+
+function protectedConflictRows(rows: UploadConflictRow[]): UploadConflictRow[] {
+  return rows.filter(row => row.entry !== undefined && isProtectedEntry(row.entry))
+}
+
+function conflictProtectedMessage(rows: UploadConflictRow[]): string {
+  return rows
+    .map(row => (row.entry ? uploadOverwriteMessage(row.path, row.entry) : ''))
+    .filter(text => text.length > 0)
+    .join('\n')
+}
+
+function confirmConflictReplace(): void {
+  const dialog = conflictDialog.value
+  if (!dialog) return
+  conflictDialog.value = null
+  const batch = dialog.batch
+  const conflictPaths = new Set(dialog.conflicts.map(row => row.path))
+  for (const item of dialog.items) {
+    if (conflictPaths.has(item.path)) item.confirm = true
+  }
+  const protectedRows = protectedConflictRows(dialog.conflicts)
+  if (protectedRows.length > 0) {
     pendingConfirm.value = {
-      message: uploadOverwriteMessage(path, existing),
-      run: async () => { await runUpload(path, file, true) },
+      message: conflictProtectedMessage(protectedRows),
+      run: async () => { await continueUploadBatch(batch) },
+      cancel: () => { void finishUploadBatch(batch) },
     }
     return
   }
-  void runUpload(path, file, false)
+  void continueUploadBatch(batch)
 }
 
-async function runUpload(path: string, file: File, confirmed: boolean): Promise<void> {
-  uploadSubmitting.value = true
+function cancelConflictDialog(): void {
+  const dialog = conflictDialog.value
+  if (!dialog) return
+  conflictDialog.value = null
+  void finishUploadBatch(dialog.batch)
+}
+
+async function listDirectoryForUpload(dir: string): Promise<StrategyWorkspaceEntry[]> {
   try {
-    await strategiesApi.filesUpload(props.strategyId, path, file, confirmed)
-    operationError.value = ''
-    closeUploadDialog()
-    await reloadTree()
-    if (activePanel.value === 'audit') void auditPanelRef.value?.refresh()
-  } catch (error) {
-    if (!confirmed && error instanceof ApiError && error.body?.code === 'confirmation_required') {
-      pendingConfirm.value = {
-        message: '该操作涉及受保护文件，需要确认后才能继续。',
-        run: async () => { await runUpload(path, file, true) },
-      }
-      return
-    }
-    showOperationError(error, 'upload')
-  } finally {
-    uploadSubmitting.value = false
+    const resp = await strategiesApi.files(props.strategyId, { path: dir, showHidden: true })
+    if (resp.state === 'read_only' || resp.state === 'writable') workspaceState.value = resp.state
+    return Array.isArray(resp.entries) ? resp.entries : []
+  } catch {
+    return entriesByDir.value[dir] ?? []
   }
 }
 
-// --- 行内「⋯」菜单（#1380；文件 = 重命名 / 下载 / 删除，目录 = 重命名 / 删除）---
-function parentDirectory(path: string): string {
-  const slash = path.lastIndexOf('/')
-  return slash >= 0 ? path.slice(0, slash) : ''
+/** 拖入 / 粘贴整批预检：按父目录查服务端最新目录列表判冲突；只读态有冲突整批放弃 */
+async function handleIncomingFiles(
+  files: File[],
+  targetDirectory: string,
+  origin: UploadBatchOrigin,
+): Promise<void> {
+  if (files.length === 0 || uploadSubmitting.value) return
+  if (visibleDialog.value !== null) return
+  const items: UploadBatchItem[] = files.map(file => ({
+    file,
+    path: joinDirectoryPath(targetDirectory, file.name),
+    confirm: false,
+  }))
+  operationError.value = ''
+  uploadSubmitting.value = true
+  const conflicts: UploadConflictRow[] = []
+  try {
+    const directories = [...new Set(items.map(item => parentDirectory(item.path)))]
+    for (const dir of directories) {
+      const entries = await listDirectoryForUpload(dir)
+      if (!alive) return
+      for (const item of items) {
+        if (parentDirectory(item.path) !== dir) continue
+        const entry = findUploadConflict(entries, item.path)
+        if (entry) conflicts.push({ path: item.path, entry })
+      }
+    }
+  } finally {
+    uploadSubmitting.value = false
+  }
+  if (conflicts.length === 0) {
+    beginUploadBatch(items, origin)
+    return
+  }
+  if (workspaceState.value === 'read_only') {
+    operationError.value = '只读状态不可覆盖已有文件'
+    return
+  }
+  openConflictDialog(items, conflicts, origin)
 }
 
-function joinDirectoryPath(directory: string, name: string): string {
-  return directory ? `${directory}/${name}` : name
+function clearDragState(): void {
+  dragOverDirectory.value = null
+  isDragOver.value = false
 }
+
+function directoryPathFromTarget(target: EventTarget | null): string | null {
+  const element = target instanceof Element ? target : null
+  const dirRow = element?.closest('[data-entry-type="directory"][data-entry-path]')
+  const path = dirRow?.getAttribute('data-entry-path')
+  return typeof path === 'string' && path.length > 0 ? path : null
+}
+
+function onWorkspaceDragOver(event: DragEvent): void {
+  const dataTransfer = event.dataTransfer
+  if (!dataTransfer) return
+  const types = Array.from(dataTransfer.types ?? [])
+  const files = Array.from(dataTransfer.files ?? [])
+  if (!types.includes('Files') && files.length === 0) return
+  event.preventDefault()
+  if (visibleDialog.value !== null || uploadSubmitting.value) return
+  dragOverDirectory.value = directoryPathFromTarget(event.target)
+  isDragOver.value = true
+}
+
+function onWorkspaceDragLeave(event: DragEvent): void {
+  const current = event.currentTarget instanceof HTMLElement ? event.currentTarget : null
+  const related = event.relatedTarget instanceof Node ? event.relatedTarget : null
+  if (current && related && current.contains(related)) return
+  clearDragState()
+}
+
+function onWorkspaceDrop(event: DragEvent): void {
+  const dataTransfer = event.dataTransfer
+  const files = Array.from(dataTransfer?.files ?? [])
+  const types = Array.from(dataTransfer?.types ?? [])
+  const targetDirectory = directoryPathFromTarget(event.target) ?? selectedDirectory.value
+  clearDragState()
+  if (files.length === 0) {
+    if (types.includes('Files')) event.preventDefault()
+    return
+  }
+  event.preventDefault()
+  if (visibleDialog.value !== null || uploadSubmitting.value) return
+  void handleIncomingFiles(files, targetDirectory, 'drop')
+}
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  const tag = target.tagName
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true
+  if (target.isContentEditable) return true
+  if (target.closest('[contenteditable="true"]')) return true
+  return target.closest('.cm-editor') !== null
+}
+
+function onWindowPaste(event: ClipboardEvent): void {
+  const files = Array.from(event.clipboardData?.files ?? [])
+  if (files.length === 0) return
+  if (isEditableTarget(event.target)) return
+  if (visibleDialog.value !== null || uploadSubmitting.value) {
+    event.preventDefault()
+    return
+  }
+  event.preventDefault()
+  void handleIncomingFiles(files, selectedDirectory.value, 'paste')
+}
+
+// --- 行内「⋯」菜单（#1380；文件 = 重命名 / 下载 / 删除，目录 = 重命名 / 删除）---
 
 function renameBlockedReason(entry: StrategyWorkspaceEntry): string {
   if (entry.type === 'symlink') return '符号链接不可重命名'
@@ -830,7 +1117,8 @@ function onEntryMenuAction(entry: StrategyWorkspaceEntry, key: string): void {
 function onEntryKeydown(event: KeyboardEvent, entry: StrategyWorkspaceEntry): void {
   if (event.key !== 'F2') return
   if (workspaceState.value !== 'writable' || entry.type === 'symlink') return
-  if (pendingUnsaved.value || pendingConfirm.value || renameDialog.value !== null) return
+  if (pendingUnsaved.value || pendingConfirm.value || conflictDialog.value !== null
+    || renameDialog.value !== null) return
   event.preventDefault()
   openRenameDialog(entry)
 }
@@ -871,7 +1159,7 @@ function deleteNeedsConfirm(entry: StrategyWorkspaceEntry): boolean {
 
 function openDeleteDialog(entry: StrategyWorkspaceEntry): void {
   if (workspaceState.value !== 'writable' || entry.type === 'symlink'
-    || pendingUnsaved.value || pendingConfirm.value) return
+    || pendingUnsaved.value || pendingConfirm.value || conflictDialog.value !== null) return
   closeRestoreDialog()
   operationError.value = ''
   const confirmed = deleteNeedsConfirm(entry)
@@ -889,6 +1177,7 @@ async function runDelete(path: string, confirmed: boolean): Promise<void> {
     )
     operationError.value = ''
     closeTabsUnderPath(path)
+    clearSelectionUnderPath(path)
     await reloadTree()
     if (activePanel.value === 'trash') void trashPanelRef.value?.refresh()
   } catch (error) {
@@ -922,7 +1211,7 @@ function renameConfirmMessage(from: string, to: string, entry: StrategyWorkspace
 
 function openRenameDialog(entry: StrategyWorkspaceEntry): void {
   if (workspaceState.value !== 'writable' || entry.type === 'symlink') return
-  if (pendingUnsaved.value || pendingConfirm.value) return
+  if (pendingUnsaved.value || pendingConfirm.value || conflictDialog.value !== null) return
   closeCreateDialog()
   closeUploadDialog()
   closeRestoreDialog()
@@ -988,6 +1277,7 @@ async function runRename(path: string, name: string, confirmed: boolean): Promis
       : joinDirectoryPath(parentDirectory(path), name)
     closeTabsUnderPath(path)
     if (newPath !== path) closeTabsUnderPath(newPath)
+    renameSelectionPath(path, newPath)
     closeRenameDialog()
     await reloadTree()
     if (activePanel.value === 'audit') void auditPanelRef.value?.refresh()
@@ -1080,6 +1370,7 @@ function onShowHiddenChange(event: Event): void {
 onMounted(() => {
   alive = true
   document.addEventListener('keydown', onDialogKeydown)
+  window.addEventListener('paste', onWindowPaste)
   void reloadTree()
 })
 
@@ -1092,30 +1383,94 @@ onBeforeUnmount(() => {
   alive = false
   treeSession += 1
   document.removeEventListener('keydown', onDialogKeydown)
+  window.removeEventListener('paste', onWindowPaste)
 })
 </script>
 
 <template>
-  <div class="strategy-file-workspace" data-test="strategy-file-workspace" :data-strategy-id="strategyId">
+  <!-- eslint-disable-next-line vuejs-accessibility/no-static-element-interactions -- 拖入不是点击控件：dragover/drop 是被动接收本地文件的落点；键盘等效入口由工具栏「上传」按钮与上传对话框提供（#1381） -->
+  <div
+    class="strategy-file-workspace"
+    :class="{ 'is-dragging': isDragOver }"
+    data-test="strategy-file-workspace"
+    :data-strategy-id="strategyId"
+    @dragover="onWorkspaceDragOver"
+    @dragleave="onWorkspaceDragLeave"
+    @drop="onWorkspaceDrop"
+  >
     <header class="strategy-file-workspace__header">
-      <span class="strategy-file-workspace__title">策略文件 · {{ strategyId }}</span>
-      <span
-        v-if="stateLabel"
-        class="strategy-file-workspace__state"
-        :data-state="workspaceState ?? ''"
-        data-test="strategy-file-state"
+      <div class="strategy-file-workspace__header-state">
+        <span
+          v-if="stateLabel"
+          class="strategy-file-workspace__state"
+          :data-state="workspaceState ?? ''"
+          data-test="strategy-file-state"
+        >
+          {{ stateLabel }}
+        </span>
+        <span
+          v-if="workspaceState === 'read_only'"
+          class="strategy-file-workspace__readonly"
+          role="status"
+          data-test="strategy-file-readonly-notice"
+        >
+          策略运行或受保护：当前为只读状态
+        </span>
+      </div>
+      <div
+        class="strategy-file-workspace__toolbar"
+        role="toolbar"
+        aria-label="工作区文件操作"
+        data-test="strategy-file-toolbar"
       >
-        {{ stateLabel }}
-      </span>
-      <span
-        v-if="workspaceState === 'read_only'"
-        class="strategy-file-workspace__readonly"
-        role="status"
-        data-test="strategy-file-readonly-notice"
-      >
-        策略运行或受保护：当前为只读状态
-      </span>
+        <button
+          type="button"
+          class="ds-btn ds-btn--secondary ds-btn--icon ds-btn--sm"
+          aria-label="新建文件"
+          title="新建文件"
+          data-test="strategy-file-action-new-file"
+          @click="openCreateDialog('file')"
+        >
+          <Icon name="AddFile" :size="14" />
+        </button>
+        <button
+          type="button"
+          class="ds-btn ds-btn--secondary ds-btn--icon ds-btn--sm"
+          aria-label="新建目录"
+          title="新建目录"
+          data-test="strategy-file-action-new-dir"
+          @click="openCreateDialog('directory')"
+        >
+          <Icon name="AddFolder" :size="14" />
+        </button>
+        <button
+          type="button"
+          class="ds-btn ds-btn--secondary ds-btn--icon ds-btn--sm"
+          aria-label="上传"
+          title="上传"
+          data-test="strategy-file-action-upload"
+          @click="openUploadDialog"
+        >
+          <Icon name="file-upload" :size="14" />
+        </button>
+        <MoreMenu
+          :items="toolbarMenuItems"
+          aria-label="工作区更多操作"
+          menu-aria-label="工作区更多操作"
+          trigger-test-id="strategy-file-action-more"
+          @select="onToolbarMenuSelect"
+        />
+      </div>
     </header>
+
+    <div
+      v-if="isDragOver"
+      class="strategy-file-workspace__drop-hint"
+      role="status"
+      data-test="strategy-file-drop-hint"
+    >
+      松开即可上传到：{{ dropTargetLabel }}
+    </div>
 
     <div
       v-if="operationError"
@@ -1163,50 +1518,6 @@ onBeforeUnmount(() => {
               @click="reloadTree"
             >
               刷新
-            </button>
-          </div>
-          <div class="strategy-file-workspace__actions" data-test="strategy-file-actions">
-            <button
-              type="button"
-              class="ds-btn ds-btn--secondary ds-btn--sm"
-              data-test="strategy-file-action-new-file"
-              @click="openCreateDialog('file')"
-            >
-              新建文件
-            </button>
-            <button
-              type="button"
-              class="ds-btn ds-btn--secondary ds-btn--sm"
-              data-test="strategy-file-action-new-dir"
-              @click="openCreateDialog('directory')"
-            >
-              新建目录
-            </button>
-            <button
-              type="button"
-              class="ds-btn ds-btn--secondary ds-btn--sm"
-              data-test="strategy-file-action-upload"
-              @click="openUploadDialog"
-            >
-              上传
-            </button>
-            <button
-              type="button"
-              class="ds-btn ds-btn--secondary ds-btn--sm"
-              data-test="strategy-file-action-audit"
-              :aria-pressed="activePanel === 'audit' ? 'true' : 'false'"
-              @click="togglePanel('audit')"
-            >
-              操作记录
-            </button>
-            <button
-              type="button"
-              class="ds-btn ds-btn--secondary ds-btn--sm"
-              data-test="strategy-file-action-trash"
-              :aria-pressed="activePanel === 'trash' ? 'true' : 'false'"
-              @click="togglePanel('trash')"
-            >
-              回收站 / 历史
             </button>
           </div>
           <div class="strategy-file-workspace__controls">
@@ -1274,11 +1585,17 @@ onBeforeUnmount(() => {
                 <button
                   type="button"
                   class="strategy-file-tree__entry"
-                  :class="{ 'is-expanded': isRowEntryExpanded(row) }"
+                  :class="{
+                    'is-expanded': isRowEntryExpanded(row),
+                    'is-selected': selectedEntryPath === row.entry.path,
+                    'is-drop-target': row.entry.type === 'directory' && isDragOver
+                      && dragOverDirectory === row.entry.path,
+                  }"
                   :data-test="row.entry.type === 'directory' ? 'strategy-file-tree-dir' : 'strategy-file-tree-file'"
                   :data-entry-path="row.entry.path"
                   :data-entry-type="row.entry.type"
                   :aria-expanded="row.entry.type === 'directory' ? (isRowEntryExpanded(row) ? 'true' : 'false') : undefined"
+                  :aria-current="selectedEntryPath === row.entry.path ? 'true' : undefined"
                   @click="onRowClick(row)"
                   @keydown="onEntryKeydown($event, row.entry)"
                 >
@@ -1372,7 +1689,58 @@ onBeforeUnmount(() => {
 
       <main class="strategy-file-workspace__main">
         <div
-          v-if="createDialog && visibleDialog === 'create'"
+          v-if="conflictDialog && visibleDialog === 'conflict'"
+          ref="conflictDialogEl"
+          class="strategy-file-workspace__action-panel"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="strategy-file-conflict-title"
+          tabindex="-1"
+          data-test="strategy-file-conflict-dialog"
+        >
+          <p id="strategy-file-conflict-title" class="strategy-file-workspace__action-title">
+            同名文件已存在
+          </p>
+          <p class="strategy-file-workspace__confirm-message" data-test="strategy-file-conflict-message">
+            以下 {{ conflictDialog.conflicts.length }} 个目标已存在，替换将覆盖原文件且不可撤销。
+          </p>
+          <ul class="strategy-file-workspace__conflict-list" data-test="strategy-file-conflict-list">
+            <li
+              v-for="row in conflictDialog.conflicts"
+              :key="row.path"
+              class="strategy-file-workspace__conflict-item"
+              data-test="strategy-file-conflict-item"
+              :data-conflict-path="row.path"
+            >
+              <span class="strategy-file-workspace__conflict-path">{{ row.path }}</span>
+              <span
+                v-if="row.entry && isProtectedEntry(row.entry)"
+                class="strategy-file-workspace__conflict-badge"
+              >受保护</span>
+            </li>
+          </ul>
+          <div class="strategy-file-workspace__action-actions">
+            <button
+              type="button"
+              class="ds-btn ds-btn--primary ds-btn--sm"
+              data-test="strategy-file-conflict-replace"
+              @click="confirmConflictReplace"
+            >
+              替换
+            </button>
+            <button
+              ref="conflictCancelEl"
+              type="button"
+              class="ds-btn ds-btn--secondary ds-btn--sm"
+              data-test="strategy-file-conflict-cancel"
+              @click="cancelConflictDialog"
+            >
+              取消
+            </button>
+          </div>
+        </div>
+        <div
+          v-else-if="createDialog && visibleDialog === 'create'"
           ref="createDialogEl"
           class="strategy-file-workspace__action-panel"
           role="dialog"
@@ -1754,16 +2122,40 @@ onBeforeUnmount(() => {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  justify-content: space-between;
   gap: var(--spacer-8);
   flex-shrink: 0;
 }
 
-.strategy-file-workspace__title {
-  font-size: var(--body-sm-font-size);
-  line-height: var(--body-sm-line-height);
-  font-weight: var(--font-weight-medium);
+.strategy-file-workspace__header-state {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--spacer-8);
+  min-width: 0;
+}
+
+.strategy-file-workspace__toolbar {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: var(--spacer-4);
+}
+
+.strategy-file-workspace__drop-hint {
+  flex-shrink: 0;
+  padding: var(--spacer-4) var(--spacer-8);
+  border: 1px dashed var(--border-brand);
+  border-radius: var(--radius-sm);
+  background: var(--bg-overlay-l2);
   color: var(--text-default);
-  overflow-wrap: anywhere;
+  font-size: var(--body-xs-font-size);
+  line-height: var(--body-xs-line-height);
+}
+
+.strategy-file-workspace.is-dragging {
+  outline: 1px dashed var(--border-brand);
+  outline-offset: var(--spacer-2);
 }
 
 .strategy-file-workspace__state {
@@ -1967,6 +2359,16 @@ onBeforeUnmount(() => {
 .strategy-file-tree__entry:focus-visible {
   outline: var(--border-width-focus) solid var(--border-focus);
   outline-offset: 2px;
+}
+
+.strategy-file-tree__entry.is-selected {
+  border-color: var(--border-brand);
+  background: var(--bg-overlay-l2);
+}
+
+.strategy-file-tree__entry.is-drop-target {
+  border-color: var(--border-brand);
+  background: var(--bg-overlay-l2);
 }
 
 .strategy-file-tree__chevron {
@@ -2189,12 +2591,6 @@ onBeforeUnmount(() => {
   margin-bottom: var(--spacer-8);
 }
 
-.strategy-file-workspace__actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--spacer-4);
-}
-
 .strategy-file-tree__line {
   display: flex;
   flex-wrap: wrap;
@@ -2271,6 +2667,43 @@ onBeforeUnmount(() => {
   display: flex;
   flex-wrap: wrap;
   gap: var(--spacer-6);
+}
+
+.strategy-file-workspace__conflict-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacer-4);
+  max-height: 160px;
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+  list-style: none;
+}
+
+.strategy-file-workspace__conflict-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--spacer-6);
+  min-width: 0;
+}
+
+.strategy-file-workspace__conflict-path {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--text-default);
+  font-size: var(--body-xs-font-size);
+  line-height: var(--body-xs-line-height);
+}
+
+.strategy-file-workspace__conflict-badge {
+  flex-shrink: 0;
+  padding: var(--spacer-1) var(--spacer-4);
+  border-radius: var(--radius-xs);
+  background: var(--bg-overlay-l3);
+  color: var(--text-secondary);
+  font-size: var(--body-xs-font-size);
+  line-height: var(--body-xs-line-height);
 }
 
 .strategy-file-workspace__confirm {

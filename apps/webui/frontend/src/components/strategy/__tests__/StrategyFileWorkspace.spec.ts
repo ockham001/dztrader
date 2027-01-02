@@ -3,7 +3,7 @@
 // pinned 快捷入口（仅已登记、entry_source 恒有、根外页面内打开）、多标签、服务端 state、
 // 错误与重试、目录竞态、切换策略重置、只读边界与静态约束。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
+import { mount, flushPromises, type DOMWrapper, type VueWrapper } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
@@ -227,6 +227,69 @@ async function closeRowMenu(w: VueWrapper): Promise<void> {
   document.body.dispatchEvent(new MouseEvent('click', { bubbles: true }))
   await settle()
   expect(w.find('[role="menu"]').exists()).toBe(false)
+}
+
+function clickTest(w: VueWrapper, testId: string): Promise<void> {
+  return w.find(`[data-test="${testId}"]`).trigger('click')
+}
+
+async function chooseUploadFile(w: VueWrapper, file: File): Promise<void> {
+  const input = w.find('[data-test="strategy-file-upload-input"]')
+  expect(input.exists()).toBe(true)
+  Object.defineProperty(input.element, 'files', { value: [file], configurable: true })
+  await input.trigger('change')
+  await settle()
+}
+
+function dragEventWithFiles(
+  type: 'dragover' | 'dragleave' | 'drop',
+  files: File[],
+  target: EventTarget,
+  types: string[] = ['Files'],
+): Event {
+  const event = new Event(type, { bubbles: true, cancelable: true })
+  Object.defineProperty(event, 'dataTransfer', {
+    value: { files, types, items: [], getData: () => '' },
+  })
+  target.dispatchEvent(event)
+  return event
+}
+
+function pasteEventWithFiles(files: File[], target: EventTarget = window): Event {
+  const event = new Event('paste', { bubbles: true, cancelable: true })
+  Object.defineProperty(event, 'clipboardData', { value: { files, getData: () => '' } })
+  target.dispatchEvent(event)
+  return event
+}
+
+async function openToolbarMenu(w: VueWrapper): Promise<DOMWrapper<Element>> {
+  const trigger = w.find('[data-test="strategy-file-action-more"]')
+  expect(trigger.exists(), '工具栏更多菜单触发器').toBe(true)
+  await trigger.trigger('click')
+  await settle()
+  const menu = w.find('[role="menu"]')
+  expect(menu.exists(), '工具栏更多菜单').toBe(true)
+  return menu
+}
+
+function installWorkspaceTreeMock(state: StrategyWorkspaceState): void {
+  vi.mocked(strategiesApi.files).mockImplementation(async (_id, opts) => {
+    const path = opts?.path ?? ''
+    const showHidden = opts?.showHidden === true
+    if (path === '') return listResp('', rootEntries(showHidden), { state })
+    if (path === 'docs') {
+      return listResp('docs', [
+        entry({ name: 'guide.md', path: 'docs/guide.md', size: 600, mtime: '2026-12-19T09:00:00Z' }),
+        dir('nested', 'docs/nested'),
+      ], { state })
+    }
+    if (path === 'docs/nested') {
+      return listResp('docs/nested', [
+        entry({ name: 'deep.txt', path: 'docs/nested/deep.txt', size: 5, mtime: '2026-12-19T10:00:00Z' }),
+      ], { state })
+    }
+    return listResp(path, [], { state })
+  })
 }
 
 beforeEach(() => {
@@ -842,19 +905,19 @@ describe('StrategyFileWorkspace · 状态矩阵、只读边界与静态约束（
     expect(saveBtn.attributes('disabled')).toBeDefined()
     expect(saveBtn.attributes('aria-disabled')).toBe('true')
 
-    // 只读态允许新建空文件 / 空目录 / 上传新目标
-    for (const action of [
-      'strategy-file-action-new-file',
-      'strategy-file-action-new-dir',
-      'strategy-file-action-upload',
-    ]) {
+    // 只读态允许新建空文件 / 空目录 / 上传新目标（#1381：图标按钮，可访问名走 aria-label / title）
+    for (const [action, label] of [
+      ['strategy-file-action-new-file', '新建文件'],
+      ['strategy-file-action-new-dir', '新建目录'],
+      ['strategy-file-action-upload', '上传'],
+    ] as const) {
       const button = w.find(`[data-test="${action}"]`)
       expect(button.exists(), action).toBe(true)
       expect(button.attributes('disabled'), action).toBeUndefined()
+      expect(button.classes(), action).toContain('ds-btn--icon')
+      expect(button.attributes('aria-label'), action).toBe(label)
+      expect(button.attributes('title'), action).toBe(label)
     }
-    expect(w.find('[data-test="strategy-file-action-new-file"]').text()).toContain('新建文件')
-    expect(w.find('[data-test="strategy-file-action-new-dir"]').text()).toContain('新建目录')
-    expect(w.find('[data-test="strategy-file-action-upload"]').text()).toContain('上传')
     // 不再渲染每行独立的移动 / 替换 / 删除文字按钮与行内替换 file input
     expect(w.findAll('[data-test="strategy-file-row-delete"]')).toHaveLength(0)
     expect(w.findAll('[data-test="strategy-file-row-move"]')).toHaveLength(0)
@@ -918,15 +981,18 @@ describe('StrategyFileWorkspace · 状态矩阵、只读边界与静态约束（
     await readonlyRow.trigger('keydown', { key: 'F2' })
     await settle()
     expect(w.find('[data-test="strategy-file-rename-dialog"]').exists()).toBe(false)
-    // #1316：两态都显示「操作记录」「回收站 / 历史」入口（只读态也可查看，恢复由服务端 409 兜底）
-    const auditBtn = w.find('[data-test="strategy-file-action-audit"]')
-    const trashBtn = w.find('[data-test="strategy-file-action-trash"]')
+    // #1316 / #1381：两态都显示「操作记录」「回收站 / 历史」入口，收进工具栏更多菜单（只读态也可查看，恢复由服务端 409 兜底）
+    const readonlyMenu = await openToolbarMenu(w)
+    const auditBtn = readonlyMenu.find('[data-test="strategy-file-action-audit"]')
+    const trashBtn = readonlyMenu.find('[data-test="strategy-file-action-trash"]')
     expect(auditBtn.exists()).toBe(true)
     expect(trashBtn.exists()).toBe(true)
     expect(auditBtn.text()).toContain('操作记录')
     expect(trashBtn.text()).toContain('回收站 / 历史')
     expect(auditBtn.attributes('disabled')).toBeUndefined()
     expect(trashBtn.attributes('disabled')).toBeUndefined()
+    await w.find('[data-test="strategy-file-action-more"]').trigger('click')
+    await settle()
     expect(w.findAll('input')).toHaveLength(2) // 过滤框 + 隐藏文件切换（对话框未打开时无额外输入）
     // 入口 exe 不进入文本编辑器（即使可写态也只能上传替换）
     const exePanel = w.find('[data-test="strategy-file-tab-panel"][data-tab-key="path:native_exe"]')
@@ -1065,6 +1131,24 @@ describe('StrategyFileWorkspace · 状态矩阵、只读边界与静态约束（
     for (const retired of ['strategy-file-tree__op', 'strategy-file-row-move', 'strategy-file-row-replace', 'replace-input']) {
       expect(workspaceSource, `工作区应移除退役类 / 入口 ${retired}`).not.toContain(retired)
     }
+    // #1381：工具栏图标组 / 更多菜单 / 拖入与粘贴 / 批量冲突对话框入口均已接线；废弃样式类已移除
+    for (const selector of [
+      'strategy-file-toolbar',
+      'strategy-file-action-more',
+      'strategy-file-conflict-dialog',
+      'strategy-file-conflict-title',
+      'strategy-file-conflict-list',
+      'strategy-file-conflict-item',
+      'strategy-file-conflict-replace',
+      'strategy-file-conflict-cancel',
+      'strategy-file-drop-hint',
+    ]) {
+      expect(workspaceSource, `工作区应包含 #1381 稳定入口 ${selector}`).toContain(selector)
+    }
+    expect(workspaceSource).toContain("window.addEventListener('paste'")
+    expect(workspaceSource).toContain("window.removeEventListener('paste'")
+    expect(workspaceSource).not.toContain('strategy-file-workspace__title')
+    expect(workspaceSource).not.toContain('strategy-file-workspace__actions')
     const previewWriteSource = readFileSync(join(strategyDir, 'StrategyFilePreview.vue'), 'utf8')
     expect(previewWriteSource).toContain('confirmation_required')
     expect(previewWriteSource).toContain('confirm: true')
@@ -1378,6 +1462,7 @@ describe('StrategyFileWorkspace · 多标签 dirty / 未保存确认 / 独立保
 
 describe('StrategyFileWorkspace · 文件管理（#1315，契约 rest §2.14 / §4）', () => {
   const confirmDialog = (w: VueWrapper) => w.find('[data-test="strategy-file-confirm-dialog"]')
+  const conflictDialog = (w: VueWrapper) => w.find('[data-test="strategy-file-conflict-dialog"]')
   const operationError = (w: VueWrapper) => w.find('[data-test="strategy-file-operation-error"]')
 
   function installTreeState(state: StrategyWorkspaceState): void {
@@ -1619,7 +1704,7 @@ describe('StrategyFileWorkspace · 文件管理（#1315，契约 rest §2.14 / �
     expect(exePanel.find('[data-test="strategy-file-meta-readonly-reason"]').text()).toBe('入口可执行文件')
   })
 
-  it('可写态上传覆盖入口 exe：先强确认（入口可执行文件 + 权限位），取消不提交，确认后 filesUpload(..., confirm=true)', async () => {
+  it('可写态上传覆盖入口 exe：先弹冲突对话框，替换后强确认（入口可执行文件 + 权限位），取消不提交，确认后 filesUpload(..., confirm=true)', async () => {
     installTreeState('writable')
     const w = mountWorkspace()
     await settle()
@@ -1629,6 +1714,27 @@ describe('StrategyFileWorkspace · 文件管理（#1315，契约 rest §2.14 / �
     await chooseFile(w, 'strategy-file-upload-input', file)
     expect(inputValue(w, 'strategy-file-upload-target')).toBe('native_exe')
     await clickTest(w, 'strategy-file-upload-submit')
+    await settle()
+    expect(strategiesApi.filesUpload).not.toHaveBeenCalled()
+    const conflict = conflictDialog(w)
+    expect(conflict.exists()).toBe(true)
+    expect(conflict.attributes('role')).toBe('dialog')
+    expect(conflict.attributes('aria-modal')).toBe('true')
+    expect(w.find('[data-test="strategy-file-conflict-item"]').attributes('data-conflict-path')).toBe('native_exe')
+    expect(w.find('[data-test="strategy-file-conflict-item"]').text()).toContain('受保护')
+    expect(confirmDialog(w).exists()).toBe(false)
+    // 取消冲突框：回到底层上传对话框，输入与已选文件保留，不提交
+    await clickTest(w, 'strategy-file-conflict-cancel')
+    await settle()
+    expect(conflictDialog(w).exists()).toBe(false)
+    expect(strategiesApi.filesUpload).not.toHaveBeenCalled()
+    expect(w.find('[data-test="strategy-file-upload-dialog"]').exists()).toBe(true)
+    expect(inputValue(w, 'strategy-file-upload-target')).toBe('native_exe')
+    // 再提交 → 冲突框 [替换] → 强确认框（入口可执行文件 + 权限位）
+    await clickTest(w, 'strategy-file-upload-submit')
+    await settle()
+    expect(conflictDialog(w).exists()).toBe(true)
+    await clickTest(w, 'strategy-file-conflict-replace')
     await settle()
     expect(strategiesApi.filesUpload).not.toHaveBeenCalled()
     const dialog = confirmDialog(w)
@@ -1649,6 +1755,9 @@ describe('StrategyFileWorkspace · 文件管理（#1315，契约 rest §2.14 / �
     expect(w.find('[data-test="strategy-file-upload-dialog"]').exists()).toBe(true)
 
     await clickTest(w, 'strategy-file-upload-submit')
+    await settle()
+    expect(conflictDialog(w).exists()).toBe(true)
+    await clickTest(w, 'strategy-file-conflict-replace')
     await settle()
     expect(confirmDialog(w).exists()).toBe(true)
     vi.mocked(strategiesApi.filesUpload).mockResolvedValueOnce({ ok: true, replaced: true, etag: 'etag-exe-2' })
@@ -1691,7 +1800,7 @@ describe('StrategyFileWorkspace · 文件管理（#1315，契约 rest §2.14 / �
     expect(w.find('[data-test="strategy-file-upload-dialog"]').exists()).toBe(false)
   })
 
-  it('可写态上传覆盖日志 / 已登记 / 普通文件同样需先确认，确认后带 confirm=true（每行「替换」按钮已移除）', async () => {
+  it('可写态上传覆盖日志 / 已登记 / 普通文件：先冲突对话框，受保护项替换后强确认，普通文件替换直接上传（每行「替换」按钮已移除）', async () => {
     installTreeState('writable')
     const w = mountWorkspace()
     await settle()
@@ -1705,6 +1814,10 @@ describe('StrategyFileWorkspace · 文件管理（#1315，契约 rest §2.14 / �
     const logFile = new File(['log'], 'app.log')
     await uploadWith(logFile)
     expect(strategiesApi.filesUpload).not.toHaveBeenCalled()
+    expect(conflictDialog(w).exists()).toBe(true)
+    expect(w.find('[data-test="strategy-file-conflict-item"]').text()).toContain('受保护')
+    await clickTest(w, 'strategy-file-conflict-replace')
+    await settle()
     expect(confirmDialog(w).exists()).toBe(true)
     expect(w.find('[data-test="strategy-file-confirm-message"]').text()).toContain('日志')
     vi.mocked(strategiesApi.filesUpload).mockResolvedValueOnce({ ok: true, replaced: true })
@@ -1717,6 +1830,9 @@ describe('StrategyFileWorkspace · 文件管理（#1315，契约 rest §2.14 / �
     const configFile = new File(['{}'], 'config.json')
     await uploadWith(configFile)
     expect(strategiesApi.filesUpload).toHaveBeenCalledTimes(1)
+    expect(conflictDialog(w).exists()).toBe(true)
+    await clickTest(w, 'strategy-file-conflict-replace')
+    await settle()
     expect(confirmDialog(w).exists()).toBe(true)
     expect(w.find('[data-test="strategy-file-confirm-message"]').text()).toContain('已登记')
     await clickTest(w, 'strategy-file-confirm-cancel')
@@ -1729,11 +1845,12 @@ describe('StrategyFileWorkspace · 文件管理（#1315，契约 rest §2.14 / �
     const plainFile = new File(['readme'], 'README.md')
     await uploadWith(plainFile)
     expect(strategiesApi.filesUpload).toHaveBeenCalledTimes(1)
-    expect(confirmDialog(w).exists()).toBe(true)
-    expect(w.find('[data-test="strategy-file-confirm-message"]').text()).toContain('README.md')
+    expect(conflictDialog(w).exists()).toBe(true)
     vi.mocked(strategiesApi.filesUpload).mockResolvedValueOnce({ ok: true, replaced: true })
-    await clickTest(w, 'strategy-file-confirm-ok')
+    await clickTest(w, 'strategy-file-conflict-replace')
     await settle()
+    expect(conflictDialog(w).exists()).toBe(false)
+    expect(confirmDialog(w).exists()).toBe(false)
     expect(strategiesApi.filesUpload).toHaveBeenLastCalledWith('stg_alpha', 'README.md', plainFile, true)
     expect(strategiesApi.files).toHaveBeenCalledTimes(3)
   })
@@ -2373,7 +2490,7 @@ describe('StrategyFileWorkspace · 文件管理（#1315，契约 rest §2.14 / �
     expect(document.activeElement).toBe(renameTriggerEl)
   })
 
-  it('强确认叠在输入对话框上时只渲染确认框（单一 aria-modal）；取消后回到底层上传对话框，输入值与已选文件保留', async () => {
+  it('冲突对话框叠在输入对话框上时只渲染冲突框（单一 aria-modal）；取消回到底层上传对话框保留输入与文件；受保护项替换后强确认再上传', async () => {
     installTreeState('writable')
     const w = mountWorkspace()
     await settle()
@@ -2385,24 +2502,43 @@ describe('StrategyFileWorkspace · 文件管理（#1315，契约 rest §2.14 / �
     expect(inputValue(w, 'strategy-file-upload-target')).toBe('app.log')
     await clickTest(w, 'strategy-file-upload-submit')
     await settle()
-    // 强确认在输入对话框之上：底层输入对话框隐藏，只有确认框一个 aria-modal
+    // 冲突框在输入对话框之上：底层输入对话框隐藏，只有冲突框一个 aria-modal
     expect(dialogCount()).toBe(1)
-    expect(confirmDialog(w).exists()).toBe(true)
+    expect(conflictDialog(w).exists()).toBe(true)
     expect(w.find('[data-test="strategy-file-upload-dialog"]').exists()).toBe(false)
-    expect(w.find('[data-test="strategy-file-confirm-message"]').text()).toContain('日志')
+    expect(confirmDialog(w).exists()).toBe(false)
     expect(strategiesApi.filesUpload).not.toHaveBeenCalled()
 
-    // 取消确认：回到底层上传对话框，输入值与已选文件都保留，焦点落回目标输入框
+    // 取消冲突：回到底层上传对话框，输入值与已选文件都保留，焦点落回目标输入框
+    await clickTest(w, 'strategy-file-conflict-cancel')
+    await settle()
+    expect(dialogCount()).toBe(1)
+    expect(conflictDialog(w).exists()).toBe(false)
+    expect(w.find('[data-test="strategy-file-upload-dialog"]').exists()).toBe(true)
+    expect(inputValue(w, 'strategy-file-upload-target')).toBe('app.log')
+    expect(document.activeElement).toBe(w.find('[data-test="strategy-file-upload-target"]').element)
+
+    // 不重新选文件直接再次提交：冲突框 [替换] → 受保护强确认 → 取消仍保留上传对话框
+    await clickTest(w, 'strategy-file-upload-submit')
+    await settle()
+    expect(conflictDialog(w).exists()).toBe(true)
+    await clickTest(w, 'strategy-file-conflict-replace')
+    await settle()
+    expect(dialogCount()).toBe(1)
+    expect(confirmDialog(w).exists()).toBe(true)
+    expect(w.find('[data-test="strategy-file-confirm-message"]').text()).toContain('日志')
     await clickTest(w, 'strategy-file-confirm-cancel')
     await settle()
     expect(dialogCount()).toBe(1)
     expect(confirmDialog(w).exists()).toBe(false)
     expect(w.find('[data-test="strategy-file-upload-dialog"]').exists()).toBe(true)
     expect(inputValue(w, 'strategy-file-upload-target')).toBe('app.log')
-    expect(document.activeElement).toBe(w.find('[data-test="strategy-file-upload-target"]').element)
 
-    // 不重新选文件直接再次提交：仍用保留的 File 强确认并带 confirm=true 上传
+    // 再次提交 → 冲突 [替换] → 强确认 [确认]：仍用保留的 File 带 confirm=true 上传
     await clickTest(w, 'strategy-file-upload-submit')
+    await settle()
+    expect(conflictDialog(w).exists()).toBe(true)
+    await clickTest(w, 'strategy-file-conflict-replace')
     await settle()
     expect(confirmDialog(w).exists()).toBe(true)
     vi.mocked(strategiesApi.filesUpload).mockResolvedValueOnce({ ok: true, replaced: true })
@@ -2474,12 +2610,14 @@ describe('StrategyFileWorkspace · 操作记录 / 回收站 / 恢复（#1316，�
   }
 
   async function openAudit(w: VueWrapper): Promise<void> {
-    await clickTest(w, 'strategy-file-action-audit')
+    const menu = await openToolbarMenu(w)
+    await menu.find('[role="menuitem"][data-test="strategy-file-action-audit"]').trigger('click')
     await settle()
   }
 
   async function openTrash(w: VueWrapper): Promise<void> {
-    await clickTest(w, 'strategy-file-action-trash')
+    const menu = await openToolbarMenu(w)
+    await menu.find('[role="menuitem"][data-test="strategy-file-action-trash"]').trigger('click')
     await settle()
   }
 
@@ -2503,7 +2641,11 @@ describe('StrategyFileWorkspace · 操作记录 / 回收站 / 恢复（#1316，�
     await openAudit(w)
     expect(strategiesApi.filesAudit).toHaveBeenCalledWith('stg_alpha')
     expect(auditPanel(w).exists()).toBe(true)
-    expect(w.find('[data-test="strategy-file-action-audit"]').attributes('aria-pressed')).toBe('true')
+    // #1381：入口收进工具栏更多菜单；面板打开后菜单项标注已打开
+    const openedMenu = await openToolbarMenu(w)
+    expect(openedMenu.find('[data-test="strategy-file-action-audit"]').text()).toContain('已打开')
+    await w.find('[data-test="strategy-file-action-more"]').trigger('click')
+    await settle()
 
     const rows = w.findAll('[data-test="strategy-file-audit-row"]')
     expect(rows).toHaveLength(2)
@@ -2540,13 +2682,14 @@ describe('StrategyFileWorkspace · 操作记录 / 回收站 / 恢复（#1316，�
     expect(w.find('[data-test="strategy-file-tab"][data-tab-key="path:strategy.py"]').exists()).toBe(true)
     expect(w.find('[data-test="strategy-file-tree-file"][data-entry-path="strategy.py"]').exists()).toBe(true)
 
-    // 可写态同样显示两个入口
+    // 可写态同样显示两个入口（工具栏更多菜单内）
     installWritableTree()
     const writable = mountWorkspace()
     await settle()
     expect(writable.find('[data-test="strategy-file-state"]').attributes('data-state')).toBe('writable')
-    expect(writable.find('[data-test="strategy-file-action-audit"]').exists()).toBe(true)
-    expect(writable.find('[data-test="strategy-file-action-trash"]').exists()).toBe(true)
+    const writableMenu = await openToolbarMenu(writable)
+    expect(writableMenu.find('[data-test="strategy-file-action-audit"]').exists()).toBe(true)
+    expect(writableMenu.find('[data-test="strategy-file-action-trash"]').exists()).toBe(true)
   })
 
   it('操作记录分页：加载更多传 before_id，追加去重保持倒序；加载更多失败保留列表并可重试', async () => {
@@ -2638,7 +2781,11 @@ describe('StrategyFileWorkspace · 操作记录 / 回收站 / 恢复（#1316，�
     await openTrash(w)
     expect(strategiesApi.filesTrash).toHaveBeenCalledWith('stg_alpha')
     expect(trashPanel(w).exists()).toBe(true)
-    expect(w.find('[data-test="strategy-file-action-trash"]').attributes('aria-pressed')).toBe('true')
+    // #1381：入口收进工具栏更多菜单；面板打开后菜单项标注已打开
+    const trashMenu = await openToolbarMenu(w)
+    expect(trashMenu.find('[data-test="strategy-file-action-trash"]').text()).toContain('已打开')
+    await w.find('[data-test="strategy-file-action-more"]').trigger('click')
+    await settle()
     const rows = w.findAll('[data-test="strategy-file-trash-row"]')
     expect(rows.map(row => row.attributes('data-backup-id'))).toEqual(['9', '8', '7'])
     expect(rows.map(row => row.find('[data-test="strategy-file-trash-kind"]').text().trim()))
@@ -2900,5 +3047,641 @@ describe('StrategyFileWorkspace · 操作记录 / 回收站 / 恢复（#1316，�
     expect(strategiesApi.filesTrash).toHaveBeenCalledTimes(2)
     expect(strategiesApi.files).toHaveBeenCalledTimes(2)
     expect(trashPanel(w).exists()).toBe(true)
+  })
+})
+
+describe('StrategyFileWorkspace · 工具栏移位与更多菜单（#1381）', () => {
+  it('header 去重标题：保留 state 徽章与只读提示，右侧图标工具栏（新建文件 / 新建目录 / 上传）可访问名与图标；侧栏操作块移除', async () => {
+    const w = mountWorkspace()
+    await settle()
+    const header = w.find('header.strategy-file-workspace__header')
+    expect(header.exists()).toBe(true)
+    expect(header.find('.strategy-file-workspace__title').exists()).toBe(false)
+    expect(header.text()).not.toContain('策略文件 ·')
+    expect(header.text()).not.toContain('stg_alpha')
+    expect(header.find('[data-test="strategy-file-state"]').attributes('data-state')).toBe('read_only')
+    expect(header.find('[data-test="strategy-file-readonly-notice"]').text()).toContain('只读')
+    const toolbar = header.find('[data-test="strategy-file-toolbar"]')
+    expect(toolbar.exists()).toBe(true)
+    expect(toolbar.attributes('role')).toBe('toolbar')
+    expect(toolbar.attributes('aria-label')).toBeTruthy()
+
+    const expected: Array<[string, string, string]> = [
+      ['strategy-file-action-new-file', '新建文件', 'AddFile'],
+      ['strategy-file-action-new-dir', '新建目录', 'AddFolder'],
+      ['strategy-file-action-upload', '上传', 'file-upload'],
+    ]
+    for (const [testId, label, icon] of expected) {
+      const button = toolbar.find(`[data-test="${testId}"]`)
+      expect(button.exists(), testId).toBe(true)
+      expect(button.element.tagName, testId).toBe('BUTTON')
+      expect(button.classes(), testId).toEqual(
+        expect.arrayContaining(['ds-btn', 'ds-btn--secondary', 'ds-btn--icon', 'ds-btn--sm']),
+      )
+      expect(button.attributes('aria-label'), testId).toBe(label)
+      expect(button.attributes('title'), testId).toBe(label)
+      expect(button.text().trim(), testId).toBe('')
+      expect(button.attributes('disabled'), testId).toBeUndefined()
+      const iconEl = button.find('.icon')
+      expect(iconEl.exists(), `${testId} icon`).toBe(true)
+      expect(String(iconEl.attributes('style')), `${testId} icon`)
+        .toContain(`/icons/builtin/${icon}.svg`)
+    }
+    // 侧栏操作块整块移除（不再有 5 个文字按钮）
+    expect(w.find('.strategy-file-workspace__actions').exists()).toBe(false)
+    expect(w.find('[data-test="strategy-file-actions"]').exists()).toBe(false)
+    expect(toolbar.findAll('button')).toHaveLength(4) // 3 图标按钮 + 更多菜单触发器
+
+    // 样式：header 右侧对齐、toolbar 规则存在；废弃 title / actions 规则移除
+    const here = dirname(fileURLToPath(import.meta.url))
+    const source = readFileSync(resolve(here, '..', 'StrategyFileWorkspace.vue'), 'utf8')
+    expect(source).toMatch(/\.strategy-file-workspace__header\s*\{[^}]*justify-content:\s*space-between/)
+    expect(source).toMatch(/\.strategy-file-workspace__toolbar\s*\{/)
+    expect(source).not.toMatch(/\.strategy-file-workspace__title\s*\{/)
+    expect(source).not.toMatch(/\.strategy-file-workspace__actions\s*\{/)
+  })
+
+  it('工具栏更多菜单：操作记录 / 回收站 / 历史（图标与 data-test），选择后切换 / 关闭对应面板并标记已打开', async () => {
+    const w = mountWorkspace()
+    await settle()
+    const trigger = w.find('[data-test="strategy-file-action-more"]')
+    expect(trigger.exists()).toBe(true)
+    expect(trigger.classes()).toContain('ds-btn--icon')
+    expect(trigger.attributes('aria-label')).toBe('工作区更多操作')
+    expect(trigger.attributes('aria-haspopup')).toBe('menu')
+
+    const menu = await openToolbarMenu(w)
+    expect(menu.attributes('aria-label')).toBe('工作区更多操作')
+    const items = menu.findAll('[role="menuitem"]')
+    expect(items.map(item => item.attributes('data-test'))).toEqual([
+      'strategy-file-action-audit',
+      'strategy-file-action-trash',
+    ])
+    expect(items[0].text()).toBe('操作记录')
+    expect(items[1].text()).toBe('回收站 / 历史')
+    expect(String(items[0].find('.icon').attributes('style'))).toContain('/icons/builtin/history.svg')
+    expect(String(items[1].find('.icon').attributes('style'))).toContain('/icons/builtin/Delete.svg')
+
+    // 打开操作记录
+    await items[0].trigger('click')
+    await settle()
+    expect(w.find('[data-test="strategy-file-audit-panel"]').exists()).toBe(true)
+    expect(strategiesApi.filesAudit).toHaveBeenCalledWith('stg_alpha')
+    expect(w.find('[role="menu"]').exists()).toBe(false)
+
+    // 菜单项标记已打开；切到回收站
+    const openedMenu = await openToolbarMenu(w)
+    expect(openedMenu.find('[data-test="strategy-file-action-audit"]').text()).toContain('操作记录')
+    expect(openedMenu.find('[data-test="strategy-file-action-audit"]').text()).toContain('已打开')
+    expect(openedMenu.find('[data-test="strategy-file-action-trash"]').text()).toBe('回收站 / 历史')
+    await openedMenu.find('[data-test="strategy-file-action-trash"]').trigger('click')
+    await settle()
+    expect(w.find('[data-test="strategy-file-trash-panel"]').exists()).toBe(true)
+    expect(w.find('[data-test="strategy-file-audit-panel"]').exists()).toBe(false)
+    expect(strategiesApi.filesTrash).toHaveBeenCalledWith('stg_alpha')
+
+    // 再点回收站项：面板关闭
+    const trashMenu = await openToolbarMenu(w)
+    expect(trashMenu.find('[data-test="strategy-file-action-trash"]').text()).toContain('已打开')
+    await trashMenu.find('[data-test="strategy-file-action-trash"]').trigger('click')
+    await settle()
+    expect(w.find('[data-test="strategy-file-trash-panel"]').exists()).toBe(false)
+    expect(w.find('[role="menu"]').exists()).toBe(false)
+  })
+})
+
+describe('StrategyFileWorkspace · 拖入 / 粘贴上传与批量冲突（#1381）', () => {
+  const workspaceRoot = (w: VueWrapper) => w.find('[data-test="strategy-file-workspace"]').element as HTMLElement
+  const conflictDialog = (w: VueWrapper) => w.find('[data-test="strategy-file-conflict-dialog"]')
+  const confirmDialog = (w: VueWrapper) => w.find('[data-test="strategy-file-confirm-dialog"]')
+  const operationError = (w: VueWrapper) => w.find('[data-test="strategy-file-operation-error"]')
+
+  it('拖入空白且无选中：多文件整批预检后顺序上传到根目录（confirm=false），reload 并清除拖入态', async () => {
+    const w = mountWorkspace()
+    await settle()
+    const root = workspaceRoot(w)
+    const first = new File(['one'], 'one.txt', { type: 'text/plain' })
+    const second = new File(['two'], 'two.txt', { type: 'text/plain' })
+    const over = dragEventWithFiles('dragover', [first, second], root)
+    await settle()
+    expect(over.defaultPrevented).toBe(true)
+    expect(root.classList.contains('is-dragging')).toBe(true)
+    const hint = w.find('[data-test="strategy-file-drop-hint"]')
+    expect(hint.exists()).toBe(true)
+    expect(hint.attributes('role')).toBe('status')
+    expect(hint.text()).toContain('根目录')
+    expect(strategiesApi.filesUpload).not.toHaveBeenCalled()
+
+    const drop = dragEventWithFiles('drop', [first, second], root)
+    await settle()
+    expect(drop.defaultPrevented).toBe(true)
+    expect(strategiesApi.files).toHaveBeenCalledWith('stg_alpha', { path: '', showHidden: true })
+    expect(vi.mocked(strategiesApi.filesUpload).mock.calls.map(c => [c[1], c[3]])).toEqual([
+      ['one.txt', false],
+      ['two.txt', false],
+    ])
+    expect(vi.mocked(strategiesApi.filesUpload).mock.calls[0][2]).toBe(first)
+    expect(vi.mocked(strategiesApi.filesUpload).mock.calls[1][2]).toBe(second)
+    // 初始 + 预检 + reload
+    expect(strategiesApi.files).toHaveBeenCalledTimes(3)
+    expect(strategiesApi.files).toHaveBeenLastCalledWith('stg_alpha', { path: '', showHidden: false })
+    expect(w.find('[data-test="strategy-file-drop-hint"]').exists()).toBe(false)
+    expect(root.classList.contains('is-dragging')).toBe(false)
+    expect(operationError(w).exists()).toBe(false)
+  })
+
+  it('落点规则：选中目录 / 选中文件 / 直接拖到目录行；粘贴同规则（选中的行有 is-selected / aria-current）', async () => {
+    const w = mountWorkspace()
+    await settle()
+    const root = workspaceRoot(w)
+    const rowOf = (selector: string) => w.find(selector)
+    // 选中目录 docs（点击同时展开）
+    await rowOf('[data-test="strategy-file-tree-dir"][data-entry-path="docs"]').trigger('click')
+    await settle()
+    expect(rowOf('[data-test="strategy-file-tree-dir"][data-entry-path="docs"]').classes()).toContain('is-selected')
+    expect(rowOf('[data-test="strategy-file-tree-dir"][data-entry-path="docs"]').attributes('aria-current')).toBe('true')
+    expect(rowOf('[data-test="strategy-file-tree-file"][data-entry-path="strategy.py"]').classes())
+      .not.toContain('is-selected')
+
+    // 拖到空白 → 选中目录 docs
+    const notes = new File(['notes'], 'notes.md')
+    dragEventWithFiles('drop', [notes], root)
+    await settle()
+    expect(strategiesApi.files).toHaveBeenCalledWith('stg_alpha', { path: 'docs', showHidden: true })
+    expect(strategiesApi.filesUpload).toHaveBeenCalledWith('stg_alpha', 'docs/notes.md', notes, false)
+
+    // 选中文件 docs/guide.md → 父目录 docs；粘贴同规则
+    vi.mocked(strategiesApi.filesUpload).mockClear()
+    const guideSelector = '[data-test="strategy-file-tree-file"][data-entry-path="docs/guide.md"]'
+    expect(rowOf(guideSelector).exists()).toBe(true)
+    await rowOf(guideSelector).trigger('click')
+    await settle()
+    expect(rowOf(guideSelector).classes()).toContain('is-selected')
+    expect(rowOf('[data-test="strategy-file-tree-dir"][data-entry-path="docs"]').classes()).not.toContain('is-selected')
+    const pasted = new File(['paste'], 'pasted.md')
+    const paste = pasteEventWithFiles([pasted])
+    await settle()
+    expect(paste.defaultPrevented).toBe(true)
+    expect(strategiesApi.files).toHaveBeenCalledWith('stg_alpha', { path: 'docs', showHidden: true })
+    expect(strategiesApi.filesUpload).toHaveBeenCalledWith('stg_alpha', 'docs/pasted.md', pasted, false)
+
+    // 直接拖到目录行 docs/nested（即使当前选中别的）：进该目录，且不改变当前选中
+    vi.mocked(strategiesApi.filesUpload).mockClear()
+    const nestedSelector = '[data-test="strategy-file-tree-dir"][data-entry-path="docs/nested"]'
+    expect(rowOf(nestedSelector).exists()).toBe(true)
+    const deep = new File(['deep'], 'nested.txt')
+    dragEventWithFiles('drop', [deep], rowOf(nestedSelector).element)
+    await settle()
+    expect(strategiesApi.files).toHaveBeenCalledWith('stg_alpha', { path: 'docs/nested', showHidden: true })
+    expect(strategiesApi.filesUpload).toHaveBeenCalledWith('stg_alpha', 'docs/nested/nested.txt', deep, false)
+    expect(rowOf(guideSelector).classes()).toContain('is-selected')
+  })
+
+  it('拖入预览态：目录行 is-drop-target 与提示落点随目标切换，离开 / 放下后清除；非文件拖入忽略', async () => {
+    const w = mountWorkspace()
+    await settle()
+    const root = workspaceRoot(w)
+    const docsRow = () => w.find('[data-test="strategy-file-tree-dir"][data-entry-path="docs"]')
+    // 非文件拖入（无 Files 类型 / 无 files）不进入拖入态
+    const textDrag = dragEventWithFiles('dragover', [], root, ['text/plain'])
+    await settle()
+    expect(textDrag.defaultPrevented).toBe(false)
+    expect(root.classList.contains('is-dragging')).toBe(false)
+    expect(w.find('[data-test="strategy-file-drop-hint"]').exists()).toBe(false)
+
+    // 目录行 dragover（测试环境只给 types 或 files 均可）
+    const overDir = dragEventWithFiles('dragover', [], docsRow().element)
+    await settle()
+    expect(overDir.defaultPrevented).toBe(true)
+    expect(root.classList.contains('is-dragging')).toBe(true)
+    expect(docsRow().classes()).toContain('is-drop-target')
+    expect(w.find('[data-test="strategy-file-drop-hint"]').text()).toContain('docs')
+
+    // 移到空白：落点回到 selectedDirectory（无选中 = 根目录）
+    dragEventWithFiles('dragover', [], root)
+    await settle()
+    expect(docsRow().classes()).not.toContain('is-drop-target')
+    expect(w.find('[data-test="strategy-file-drop-hint"]').text()).toContain('根目录')
+
+    // 离开根元素清除
+    dragEventWithFiles('dragleave', [], root)
+    await settle()
+    expect(root.classList.contains('is-dragging')).toBe(false)
+    expect(w.find('[data-test="strategy-file-drop-hint"]').exists()).toBe(false)
+  })
+
+  it('粘贴过滤：无 files 不处理；可编辑输入框 / contenteditable 内粘贴不触发；模态打开时阻止默认行为但不处理', async () => {
+    const w = mountWorkspace()
+    await settle()
+    const empty = pasteEventWithFiles([])
+    await settle()
+    expect(empty.defaultPrevented).toBe(false)
+    expect(strategiesApi.filesUpload).not.toHaveBeenCalled()
+
+    const filter = w.find('[data-test="strategy-file-filter"]').element as HTMLElement
+    const inFilter = pasteEventWithFiles([new File(['x'], 'ignored.txt')], filter)
+    await settle()
+    expect(inFilter.defaultPrevented).toBe(false)
+    const editable = document.createElement('div')
+    editable.setAttribute('contenteditable', 'true')
+    document.body.appendChild(editable)
+    const inEditable = pasteEventWithFiles([new File(['y'], 'editable.txt')], editable)
+    await settle()
+    expect(inEditable.defaultPrevented).toBe(false)
+    expect(strategiesApi.filesUpload).not.toHaveBeenCalled()
+    expect(strategiesApi.files).toHaveBeenCalledTimes(1)
+
+    await clickTest(w, 'strategy-file-action-upload')
+    await settle()
+    const modal = pasteEventWithFiles([new File(['x'], 'modal.txt')])
+    await settle()
+    expect(modal.defaultPrevented).toBe(true)
+    expect(strategiesApi.filesUpload).not.toHaveBeenCalled()
+    expect(strategiesApi.files).toHaveBeenCalledTimes(1)
+  })
+
+  it('拖入整批预检冲突：列出冲突 path 且此时 0 上传；[取消] 整批放弃、无新文件；[替换] 冲突项 confirm=true、新项 false、顺序上传并 reload', async () => {
+    installWorkspaceTreeMock('writable')
+    const w = mountWorkspace()
+    await settle()
+    const root = workspaceRoot(w)
+    await w.find('[data-test="strategy-file-tree-dir"][data-entry-path="docs"]').trigger('click')
+    await settle()
+    const conflictFile = new File(['new guide'], 'guide.md')
+    const freshFile = new File(['fresh'], 'fresh.md')
+
+    const before = visibleEntryNames(w)
+    dragEventWithFiles('drop', [conflictFile, freshFile], root)
+    await settle()
+    expect(strategiesApi.filesUpload).not.toHaveBeenCalled()
+    const dialog = conflictDialog(w)
+    expect(dialog.exists()).toBe(true)
+    expect(dialog.attributes('role')).toBe('dialog')
+    expect(dialog.attributes('aria-modal')).toBe('true')
+    expect(dialog.attributes('aria-labelledby')).toBe('strategy-file-conflict-title')
+    expect(w.find('#strategy-file-conflict-title').text()).toBe('同名文件已存在')
+    expect(w.find('[data-test="strategy-file-conflict-list"]').exists()).toBe(true)
+    const rows = w.findAll('[data-test="strategy-file-conflict-item"]')
+    expect(rows).toHaveLength(1)
+    expect(rows[0].attributes('data-conflict-path')).toBe('docs/guide.md')
+    expect(rows[0].text()).toContain('docs/guide.md')
+    expect(rows[0].text()).not.toContain('受保护')
+    expect(document.activeElement).toBe(w.find('[data-test="strategy-file-conflict-cancel"]').element)
+
+    await clickTest(w, 'strategy-file-conflict-cancel')
+    await settle()
+    expect(conflictDialog(w).exists()).toBe(false)
+    expect(strategiesApi.filesUpload).not.toHaveBeenCalled()
+    expect(visibleEntryNames(w)).toEqual(before)
+    expect(w.find('[role="dialog"][aria-modal="true"]').exists()).toBe(false)
+
+    // 再次拖入并替换：非受保护冲突不弹强确认；冲突项 confirm=true、新项 confirm=false
+    dragEventWithFiles('drop', [conflictFile, freshFile], root)
+    await settle()
+    expect(conflictDialog(w).exists()).toBe(true)
+    await clickTest(w, 'strategy-file-conflict-replace')
+    await settle()
+    expect(conflictDialog(w).exists()).toBe(false)
+    expect(confirmDialog(w).exists()).toBe(false)
+    expect(vi.mocked(strategiesApi.filesUpload).mock.calls.map(c => [c[1], c[3]])).toEqual([
+      ['docs/guide.md', true],
+      ['docs/fresh.md', false],
+    ])
+    expect(strategiesApi.filesUpload).toHaveBeenCalledTimes(2)
+    expect(w.find('[role="dialog"][aria-modal="true"]').exists()).toBe(false)
+    expect(strategiesApi.files).toHaveBeenCalledWith('stg_alpha', { path: '', showHidden: false })
+  })
+
+  it('拖入受保护冲突（app.log / native_exe）：冲突项标受保护，[替换] 先强确认（合并列出）；取消不传、确认后两者均 confirm=true；普通冲突不弹强确认', async () => {
+    installWorkspaceTreeMock('writable')
+    const w = mountWorkspace()
+    await settle()
+    const root = workspaceRoot(w)
+    const logFile = new File(['new log'], 'app.log')
+    const exeFile = new File(['new exe'], 'native_exe')
+    dragEventWithFiles('drop', [logFile, exeFile], root)
+    await settle()
+    expect(conflictDialog(w).exists()).toBe(true)
+    const rows = w.findAll('[data-test="strategy-file-conflict-item"]')
+    expect(rows.map(row => row.attributes('data-conflict-path'))).toEqual(['app.log', 'native_exe'])
+    expect(rows[0].text()).toContain('受保护')
+    expect(rows[1].text()).toContain('受保护')
+    expect(strategiesApi.filesUpload).not.toHaveBeenCalled()
+
+    await clickTest(w, 'strategy-file-conflict-replace')
+    await settle()
+    expect(strategiesApi.filesUpload).not.toHaveBeenCalled()
+    const message = w.find('[data-test="strategy-file-confirm-message"]').text()
+    expect(message).toContain('入口可执行文件')
+    expect(message).toContain('权限位')
+    expect(message).toContain('日志')
+    expect(message).toContain('app.log')
+    expect(message).toContain('native_exe')
+
+    // 强确认取消：整批中止，一个都不传
+    await clickTest(w, 'strategy-file-confirm-cancel')
+    await settle()
+    expect(strategiesApi.filesUpload).not.toHaveBeenCalled()
+    expect(confirmDialog(w).exists()).toBe(false)
+
+    // 再次拖入 → [替换] → 强确认 [确认]：两项按序 confirm=true
+    dragEventWithFiles('drop', [logFile, exeFile], root)
+    await settle()
+    expect(conflictDialog(w).exists()).toBe(true)
+    await clickTest(w, 'strategy-file-conflict-replace')
+    await settle()
+    expect(confirmDialog(w).exists()).toBe(true)
+    await clickTest(w, 'strategy-file-confirm-ok')
+    await settle()
+    expect(vi.mocked(strategiesApi.filesUpload).mock.calls.map(c => [c[1], c[3]])).toEqual([
+      ['app.log', true],
+      ['native_exe', true],
+    ])
+    expect(strategiesApi.files).toHaveBeenLastCalledWith('stg_alpha', { path: '', showHidden: false })
+
+    // 普通冲突（README.md）：[替换] 直接 confirm=true 上传，不弹强确认
+    vi.mocked(strategiesApi.filesUpload).mockClear()
+    const readmeFile = new File(['readme'], 'README.md')
+    const paste = pasteEventWithFiles([readmeFile])
+    await settle()
+    expect(paste.defaultPrevented).toBe(true)
+    expect(conflictDialog(w).exists()).toBe(true)
+    expect(w.find('[data-test="strategy-file-conflict-item"]').text()).not.toContain('受保护')
+    await clickTest(w, 'strategy-file-conflict-replace')
+    await settle()
+    expect(confirmDialog(w).exists()).toBe(false)
+    expect(strategiesApi.filesUpload).toHaveBeenCalledWith('stg_alpha', 'README.md', readmeFile, true)
+  })
+
+  it('只读态拖入：无冲突全部上传（confirm=false）；有冲突显示只读错误、整批放弃、不弹冲突框', async () => {
+    const w = mountWorkspace()
+    await settle()
+    const root = workspaceRoot(w)
+    const fresh = new File(['fresh'], 'fresh.txt')
+    dragEventWithFiles('drop', [fresh], root)
+    await settle()
+    expect(strategiesApi.filesUpload).toHaveBeenCalledWith('stg_alpha', 'fresh.txt', fresh, false)
+    expect(operationError(w).exists()).toBe(false)
+
+    vi.mocked(strategiesApi.filesUpload).mockClear()
+    const before = visibleEntryNames(w)
+    dragEventWithFiles('drop', [new File(['x'], 'README.md'), new File(['y'], 'other.txt')], root)
+    await settle()
+    expect(strategiesApi.filesUpload).not.toHaveBeenCalled()
+    expect(conflictDialog(w).exists()).toBe(false)
+    const error = operationError(w)
+    expect(error.exists()).toBe(true)
+    expect(error.text()).toContain('只读')
+    expect(error.text()).not.toContain('strategy_read_only')
+    expect(visibleEntryNames(w)).toEqual(before)
+    expect(w.find('[role="dialog"][aria-modal="true"]').exists()).toBe(false)
+  })
+
+  it('拖入批次部分失败：首项 file_too_large 后项成功时错误提示保留，成功项仍触发 reload（#1381）', async () => {
+    const w = mountWorkspace()
+    await settle()
+    const root = workspaceRoot(w)
+    const big = new File(['big'], 'big.bin')
+    const ok = new File(['ok'], 'ok.txt')
+    vi.mocked(strategiesApi.filesUpload)
+      .mockRejectedValueOnce(new ApiError(413, { error: 'file too large', code: 'file_too_large' }))
+      .mockResolvedValueOnce({ ok: true, replaced: false })
+    dragEventWithFiles('drop', [big, ok], root)
+    await settle()
+    expect(vi.mocked(strategiesApi.filesUpload).mock.calls.map(c => [c[1], c[3]])).toEqual([
+      ['big.bin', false],
+      ['ok.txt', false],
+    ])
+    const error = operationError(w)
+    expect(error.exists()).toBe(true)
+    expect(error.text()).toContain('文件过大')
+    expect(error.text()).not.toContain('file_too_large')
+    // 成功项完成整批 → reload（初始 + 预检 + reload）
+    expect(strategiesApi.files).toHaveBeenCalledTimes(3)
+    expect(strategiesApi.files).toHaveBeenLastCalledWith('stg_alpha', { path: '', showHidden: false })
+    expect(w.find('[role="dialog"][aria-modal="true"]').exists()).toBe(false)
+  })
+
+  it('拖入目录等 types 含 Files 但 files 为空：drop 仍 preventDefault 防浏览器导航，不触发预检与上传（#1381）', async () => {
+    const w = mountWorkspace()
+    await settle()
+    const root = workspaceRoot(w)
+    const drop = dragEventWithFiles('drop', [], root)
+    await settle()
+    expect(drop.defaultPrevented).toBe(true)
+    expect(strategiesApi.filesUpload).not.toHaveBeenCalled()
+    expect(strategiesApi.files).toHaveBeenCalledTimes(1)
+    expect(conflictDialog(w).exists()).toBe(false)
+    expect(w.find('[role="dialog"][aria-modal="true"]').exists()).toBe(false)
+    // 无 Files 类型的 drop 不 preventDefault
+    const plain = dragEventWithFiles('drop', [], root, ['text/plain'])
+    await settle()
+    expect(plain.defaultPrevented).toBe(false)
+    expect(strategiesApi.files).toHaveBeenCalledTimes(1)
+  })
+
+  it('上传对话框新目标服务端 409 file_exists（竞态）：弹冲突对话框，[替换] 以 confirm=true 重试；取消保留上传对话框与输入', async () => {
+    installWorkspaceTreeMock('writable')
+    const w = mountWorkspace()
+    await settle()
+    await clickTest(w, 'strategy-file-action-upload')
+    await settle()
+    const file = new File(['race'], 'race.txt')
+    await chooseUploadFile(w, file)
+    vi.mocked(strategiesApi.filesUpload).mockRejectedValueOnce(
+      new ApiError(409, { error: 'file exists', code: 'file_exists' }),
+    )
+    await clickTest(w, 'strategy-file-upload-submit')
+    await settle()
+    expect(strategiesApi.filesUpload).toHaveBeenCalledTimes(1)
+    expect(strategiesApi.filesUpload).toHaveBeenLastCalledWith('stg_alpha', 'race.txt', file, false)
+    expect(conflictDialog(w).exists()).toBe(true)
+    expect(w.find('[data-test="strategy-file-conflict-item"]').attributes('data-conflict-path')).toBe('race.txt')
+    expect(confirmDialog(w).exists()).toBe(false)
+    vi.mocked(strategiesApi.filesUpload).mockResolvedValueOnce({ ok: true, replaced: true })
+    await clickTest(w, 'strategy-file-conflict-replace')
+    await settle()
+    expect(strategiesApi.filesUpload).toHaveBeenLastCalledWith('stg_alpha', 'race.txt', file, true)
+    expect(strategiesApi.filesUpload).toHaveBeenCalledTimes(2)
+    expect(conflictDialog(w).exists()).toBe(false)
+    expect(w.find('[data-test="strategy-file-upload-dialog"]').exists()).toBe(false)
+    expect(strategiesApi.files).toHaveBeenCalledTimes(2)
+
+    // 取消路径：保留上传对话框与输入 / 已选文件，不重试
+    await clickTest(w, 'strategy-file-action-upload')
+    await settle()
+    const file2 = new File(['race2'], 'race2.txt')
+    await chooseUploadFile(w, file2)
+    vi.mocked(strategiesApi.filesUpload).mockRejectedValueOnce(
+      new ApiError(409, { error: 'file exists', code: 'file_exists' }),
+    )
+    await clickTest(w, 'strategy-file-upload-submit')
+    await settle()
+    expect(conflictDialog(w).exists()).toBe(true)
+    await clickTest(w, 'strategy-file-conflict-cancel')
+    await settle()
+    expect(conflictDialog(w).exists()).toBe(false)
+    expect(w.find('[data-test="strategy-file-upload-dialog"]').exists()).toBe(true)
+    expect((w.find('[data-test="strategy-file-upload-target"]').element as HTMLInputElement).value).toBe('race2.txt')
+    expect(strategiesApi.filesUpload).toHaveBeenCalledTimes(3)
+  })
+
+  it('批次内服务端 409 confirmation_required：强确认后继续剩余项；批次内 409 file_exists：冲突框只列该 path，[替换] 设 confirm=true 重试该项并继续', async () => {
+    installWorkspaceTreeMock('writable')
+    const w = mountWorkspace()
+    await settle()
+    const root = workspaceRoot(w)
+
+    const first = new File(['1'], 'first.txt')
+    const second = new File(['2'], 'second.txt')
+    vi.mocked(strategiesApi.filesUpload)
+      .mockRejectedValueOnce(new ApiError(409, { error: 'confirmation required', code: 'confirmation_required' }))
+      .mockResolvedValueOnce({ ok: true, replaced: false })
+      .mockResolvedValueOnce({ ok: true, replaced: false })
+    dragEventWithFiles('drop', [first, second], root)
+    await settle()
+    expect(strategiesApi.filesUpload).toHaveBeenCalledTimes(1)
+    const firstCall = vi.mocked(strategiesApi.filesUpload).mock.calls[0]
+    expect(firstCall[1]).toBe('first.txt')
+    expect(firstCall[2]).toBe(first)
+    expect(firstCall[3]).toBe(false)
+    expect(confirmDialog(w).exists()).toBe(true)
+    expect(w.find('[data-test="strategy-file-confirm-message"]').text()).toContain('受保护')
+    await clickTest(w, 'strategy-file-confirm-ok')
+    await settle()
+    expect(vi.mocked(strategiesApi.filesUpload).mock.calls.map(c => [c[1], c[3]])).toEqual([
+      ['first.txt', false],
+      ['first.txt', true],
+      ['second.txt', false],
+    ])
+    expect(confirmDialog(w).exists()).toBe(false)
+    expect(operationError(w).exists()).toBe(false)
+    expect(strategiesApi.files).toHaveBeenLastCalledWith('stg_alpha', { path: '', showHidden: false })
+
+    // 批次内第二项服务端 409 file_exists（竞态）：只列冲突项，替换只重试该项
+    vi.mocked(strategiesApi.filesUpload).mockClear()
+    const third = new File(['3'], 'third.txt')
+    const fourth = new File(['4'], 'fourth.txt')
+    vi.mocked(strategiesApi.filesUpload)
+      .mockResolvedValueOnce({ ok: true, replaced: false })
+      .mockRejectedValueOnce(new ApiError(409, { error: 'file exists', code: 'file_exists' }))
+      .mockResolvedValueOnce({ ok: true, replaced: true })
+    dragEventWithFiles('drop', [third, fourth], root)
+    await settle()
+    expect(vi.mocked(strategiesApi.filesUpload).mock.calls.map(c => [c[1], c[3]])).toEqual([
+      ['third.txt', false],
+      ['fourth.txt', false],
+    ])
+    expect(conflictDialog(w).exists()).toBe(true)
+    expect(w.findAll('[data-test="strategy-file-conflict-item"]').map(row => row.attributes('data-conflict-path')))
+      .toEqual(['fourth.txt'])
+    await clickTest(w, 'strategy-file-conflict-replace')
+    await settle()
+    expect(vi.mocked(strategiesApi.filesUpload).mock.calls.map(c => [c[1], c[3]])).toEqual([
+      ['third.txt', false],
+      ['fourth.txt', false],
+      ['fourth.txt', true],
+    ])
+    expect(conflictDialog(w).exists()).toBe(false)
+    expect(strategiesApi.files).toHaveBeenLastCalledWith('stg_alpha', { path: '', showHidden: false })
+  })
+
+  it('冲突对话框 a11y：role / aria-modal / labelledby、初始焦点取消、Tab 框内循环、Esc 取消回到底层上传对话框、单模态互斥', async () => {
+    installWorkspaceTreeMock('writable')
+    const w = mountWorkspace()
+    await settle()
+    const dialogCount = () => w.findAll('[role="dialog"][aria-modal="true"]').length
+    await clickTest(w, 'strategy-file-action-upload')
+    await settle()
+    const file = new File(['log'], 'app.log')
+    await chooseUploadFile(w, file)
+    await clickTest(w, 'strategy-file-upload-submit')
+    await settle()
+    expect(dialogCount()).toBe(1)
+    const dialog = conflictDialog(w)
+    expect(dialog.exists()).toBe(true)
+    expect(dialog.attributes('role')).toBe('dialog')
+    expect(dialog.attributes('aria-modal')).toBe('true')
+    expect(dialog.attributes('aria-labelledby')).toBe('strategy-file-conflict-title')
+    expect(dialog.attributes('tabindex')).toBe('-1')
+    expect(w.find('#strategy-file-conflict-title').exists()).toBe(true)
+    expect(w.find('[data-test="strategy-file-upload-dialog"]').exists()).toBe(false)
+    const replaceBtn = w.find('[data-test="strategy-file-conflict-replace"]')
+    const cancelBtn = w.find('[data-test="strategy-file-conflict-cancel"]')
+    expect(replaceBtn.text()).toBe('替换')
+    expect(cancelBtn.text()).toBe('取消')
+    expect(document.activeElement).toBe(cancelBtn.element)
+
+    cancelBtn.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }))
+    await nextTick()
+    expect(document.activeElement).toBe(replaceBtn.element)
+    replaceBtn.element.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true }),
+    )
+    await nextTick()
+    expect(document.activeElement).toBe(cancelBtn.element)
+
+    // Esc：取消整批并回到底层上传对话框，输入与已选文件保留，焦点回到上传目标输入
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await settle()
+    expect(dialogCount()).toBe(1)
+    expect(conflictDialog(w).exists()).toBe(false)
+    expect(w.find('[data-test="strategy-file-upload-dialog"]').exists()).toBe(true)
+    expect((w.find('[data-test="strategy-file-upload-target"]').element as HTMLInputElement).value).toBe('app.log')
+    expect(document.activeElement).toBe(w.find('[data-test="strategy-file-upload-target"]').element)
+    expect(strategiesApi.filesUpload).not.toHaveBeenCalled()
+  })
+
+  it('选中状态维护：重命名选中项后选中路径同步、删除选中项后清空、切换策略重置', async () => {
+    installWorkspaceTreeMock('writable')
+    const w = mountWorkspace()
+    await settle()
+    await w.find('[data-test="strategy-file-tree-dir"][data-entry-path="docs"]').trigger('click')
+    await settle()
+    const guideSelector = '[data-test="strategy-file-tree-file"][data-entry-path="docs/guide.md"]'
+    await w.find(guideSelector).trigger('click')
+    await settle()
+    expect(w.find(guideSelector).classes()).toContain('is-selected')
+
+    // 重命名 → 选中路径同步到新路径
+    vi.mocked(strategiesApi.filesRename).mockResolvedValueOnce({ ok: true, path: 'docs/notes.md' })
+    vi.mocked(strategiesApi.files).mockImplementation(async (_id, opts) => {
+      const path = opts?.path ?? ''
+      const state: StrategyWorkspaceState = 'writable'
+      if (path === '') return listResp('', rootEntries(opts?.showHidden === true), { state })
+      if (path === 'docs') {
+        return listResp('docs', [
+          entry({ name: 'notes.md', path: 'docs/notes.md', size: 600 }),
+          dir('nested', 'docs/nested'),
+        ], { state })
+      }
+      return listResp(path, [], { state })
+    })
+    await clickRowMenuItem(w, 'docs/guide.md', 'rename')
+    await w.find('[data-test="strategy-file-rename-input"]').setValue('notes.md')
+    await clickTest(w, 'strategy-file-rename-submit')
+    await settle()
+    expect(strategiesApi.filesRename).toHaveBeenCalledWith('stg_alpha', { path: 'docs/guide.md', name: 'notes.md' })
+    const renamedSelector = '[data-test="strategy-file-tree-file"][data-entry-path="docs/notes.md"]'
+    expect(w.find(renamedSelector).exists()).toBe(true)
+    expect(w.find(renamedSelector).classes()).toContain('is-selected')
+
+    // 删除选中项后清空选中
+    vi.mocked(strategiesApi.filesDelete).mockResolvedValueOnce({ ok: true })
+    await clickRowMenuItem(w, 'docs/notes.md', 'delete')
+    await clickTest(w, 'strategy-file-confirm-ok')
+    await settle()
+    expect(strategiesApi.filesDelete).toHaveBeenCalledWith('stg_alpha', { path: 'docs/notes.md' })
+    expect(w.findAll('.is-selected')).toHaveLength(0)
+
+    // 切换策略重置选中
+    const readmeRow = w.find('[data-test="strategy-file-tree-file"][data-entry-path="README.md"]')
+    await readmeRow.trigger('click')
+    await settle()
+    expect(w.find('[data-test="strategy-file-tree-file"][data-entry-path="README.md"]').classes())
+      .toContain('is-selected')
+    await w.setProps({ strategyId: 'stg_beta' })
+    await settle()
+    expect(w.findAll('.is-selected')).toHaveLength(0)
   })
 })

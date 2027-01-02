@@ -40,6 +40,8 @@ export interface MoreMenuItem {
   danger?: boolean
   /** 在该项之前渲染一条 `role="separator"` 分隔线（首项忽略；不进入菜单项焦点序列） */
   separatorBefore?: boolean
+  /** 可选自定义 data-test（缺省 `more-menu-item-<key>`；#1381 工作区工具栏菜单沿用既有入口 test id） */
+  testId?: string
 }
 
 const props = withDefaults(defineProps<{
@@ -299,7 +301,7 @@ onBeforeUnmount(() => {
           :disabled="item.disabled === true"
           :aria-disabled="item.disabled === true ? 'true' : undefined"
           :title="item.title || undefined"
-          :data-test="`more-menu-item-${item.key}`"
+          :data-test="item.testId ?? `more-menu-item-${item.key}`"
           @click.stop="selectItem(item)"
           @keydown="onItemKeydown"
         >
