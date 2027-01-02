@@ -1,8 +1,26 @@
 import { describe, it, expect } from 'vitest'
-import { readFileSync, readdirSync, statSync } from 'node:fs'
-import { dirname, join, extname } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import postcss, { type AtRule, type Container, type Root, type Rule } from 'postcss'
+import {
+  COMPONENTS_CSS,
+  DASHBOARD_CSS,
+  SRC_ROOT,
+  SOURCE_ROOTS,
+  VUE_FILES,
+  attrValue,
+  componentsRoot,
+  decl,
+  designSection,
+  isInsideCoarseMedia,
+  isInsideHoverMedia,
+  lastRule,
+  parseTemplate,
+  relPath,
+  rulesWithSelector,
+  type ParsedTemplateSource,
+  type TemplateElement,
+} from '@/test-utils/familySpec'
 
 // #1376：控件族收敛——输入框/选择器/文本域 的样式与结构回归护栏。
 // 本 spec 锁八件不变量（全部「改回去必红」的形态，末尾附反向自证）：
@@ -23,97 +41,8 @@ import postcss, { type AtRule, type Container, type Root, type Rule } from 'post
 // .shm-num-input / .fe-address-input / .strategy-console__textarea。
 // 页签（#1378）、按钮（#1375）、复选/单选/开关/滑块（#1377）不在本票范围。
 
-const SPEC_DIR = dirname(fileURLToPath(import.meta.url))
-const CSS_DIR = join(SPEC_DIR, '..')
-const SRC_ROOT = join(CSS_DIR, '..', '..')
-const REPO_ROOT = join(SRC_ROOT, '..', '..', '..', '..')
-const COMPONENTS_CSS = join(CSS_DIR, 'components.css')
-const DASHBOARD_CSS = join(CSS_DIR, 'dashboard.css')
-const DESIGN_MD = join(REPO_ROOT, 'DESIGN.md')
-
-function collectFiles(dir: string, suffix: string, out: string[] = []): string[] {
-  for (const name of readdirSync(dir)) {
-    if (name === 'node_modules' || name === 'dist' || name === '__tests__') continue
-    const full = join(dir, name)
-    if (statSync(full).isDirectory()) collectFiles(full, suffix, out)
-    else if (extname(name) === suffix) out.push(full)
-  }
-  return out
-}
-
-const relPath = (file: string): string => file.slice(SRC_ROOT.length + 1).split('\\').join('/')
-
-function styleBlocks(file: string): string[] {
-  const text = readFileSync(file, 'utf8')
-  return [...text.matchAll(/<style[^>]*>([\s\S]*?)<\/style>/g)].map((m) => m[1])
-}
-
-/** 所有 CSS 来源：assets/css/*.css + 各 .vue 的 <style> 块 */
-function cssSources(): Array<{ file: string; css: string }> {
-  const out: Array<{ file: string; css: string }> = []
-  for (const file of collectFiles(CSS_DIR, '.css')) out.push({ file, css: readFileSync(file, 'utf8') })
-  for (const file of collectFiles(SRC_ROOT, '.vue')) {
-    styleBlocks(file).forEach((css, i) => out.push({ file: `${file}#style${i}`, css }))
-  }
-  return out
-}
-
-const SOURCE_ROOTS = cssSources().map(({ file, css }) => {
-  const [base, styleKey] = file.split('#style')
-  const rel = styleKey === undefined ? relPath(base) : `${relPath(base)}#style${styleKey}`
-  return { file, rel, isVueStyle: styleKey !== undefined, root: postcss.parse(css, { from: file }) }
-})
-
-function rulesWithSelector(root: Root, selector: string): Rule[] {
-  const out: Rule[] = []
-  root.walkRules((rule) => {
-    if (rule.selectors.some((s) => s.trim() === selector)) out.push(rule)
-  })
-  return out
-}
-
-function decl(rule: Rule | undefined, prop: string): string | undefined {
-  if (!rule) return undefined
-  let value: string | undefined
-  rule.walkDecls((d) => {
-    if (d.prop.trim().toLowerCase() === prop) value = d.value.trim()
-  })
-  return value
-}
-
 function bgDecl(rule: Rule | undefined): string | undefined {
   return decl(rule, 'background-color') ?? decl(rule, 'background')
-}
-
-function lastRule(root: Root, selector: string, prop?: string): Rule | undefined {
-  const rules = rulesWithSelector(root, selector).filter(
-    (r) => prop === undefined || decl(r, prop) !== undefined,
-  )
-  return rules[rules.length - 1]
-}
-
-function isInsideHoverMedia(rule: Rule): boolean {
-  let parent = rule.parent as Container | undefined
-  while (parent) {
-    if (parent.type === 'atrule') {
-      const at = parent as AtRule
-      if (at.name === 'media' && /(?:any-)?hover\s*:\s*hover/.test(at.params)) return true
-    }
-    parent = (parent as { parent?: Container }).parent
-  }
-  return false
-}
-
-function isInsideCoarseMedia(rule: Rule): boolean {
-  let parent = rule.parent as Container | undefined
-  while (parent) {
-    if (parent.type === 'atrule') {
-      const at = parent as AtRule
-      if (at.name === 'media' && /pointer\s*:\s*coarse/.test(at.params)) return true
-    }
-    parent = (parent as { parent?: Container }).parent
-  }
-  return false
 }
 
 /** 规则被哪些 @supports 包住（params 去多余空白） */
@@ -129,62 +58,11 @@ function supportsParams(rule: Rule): string[] {
   return out
 }
 
-const componentsRoot = postcss.parse(readFileSync(COMPONENTS_CSS, 'utf8'), { from: COMPONENTS_CSS })
-const designSource = readFileSync(DESIGN_MD, 'utf8')
-
-function designSection(heading: string): string {
-  const start = designSource.indexOf(heading)
-  if (start === -1) throw new Error(`DESIGN.md 缺少 ${heading} 段`)
-  const rest = designSource.slice(start + heading.length)
-  const next = rest.search(/\n### /)
-  return next === -1 ? rest : rest.slice(0, next)
-}
-
 // ═══════════════════════════════════════════════════════════════════════════
 // 模板解析（剥 script/style/注释保持行号；用栈跟踪祖先 class 词）
 // ═══════════════════════════════════════════════════════════════════════════
 
-const VOID_TAGS = new Set([
-  'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta',
-  'param', 'source', 'track', 'wbr',
-])
 const NON_TEXT_INPUT_TYPES = new Set(['checkbox', 'radio', 'file', 'hidden'])
-
-/** 去掉 script/style/HTML 注释，但保留换行以维持行号/偏移。 */
-function stripNonTemplate(source: string): string {
-  return source
-    .replace(/<script\b[\s\S]*?<\/script>/g, (m) => m.replace(/[^\n]/g, ' '))
-    .replace(/<style\b[\s\S]*?<\/style>/g, (m) => m.replace(/[^\n]/g, ' '))
-    .replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\n]/g, ' '))
-}
-
-function escapeRe(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
-
-function attrValue(attrs: string, name: string): string | null {
-  const re = new RegExp(`(?:^|\\s)${escapeRe(name)}=(?:"([^"]*)"|'([^']*)')`, 's')
-  const m = re.exec(attrs)
-  return m ? (m[1] ?? m[2] ?? '') : null
-}
-
-interface TemplateElement {
-  tag: string
-  line: number
-  tokens: string[]
-  dynamicClass: string
-  ancestors: string[][]
-  hasTextInputDescendant: boolean
-}
-
-interface ParsedTemplate {
-  rel: string
-  elements: TemplateElement[]
-  textInputs: TemplateElement[]
-  selects: TemplateElement[]
-  textareas: TemplateElement[]
-  dsInputs: TemplateElement[]
-}
 
 function isTextLikeInput(attrs: string): boolean {
   if (attrValue(attrs, ':type') !== null || attrValue(attrs, 'v-bind:type') !== null) return true
@@ -192,70 +70,37 @@ function isTextLikeInput(attrs: string): boolean {
   return !NON_TEXT_INPUT_TYPES.has(type)
 }
 
-/** 提取模板中的真实标签（属性引号内的 `>` 不截断；栈跟踪祖先 class 词；容忍自闭合/void）。 */
-function parseTemplate(rel: string, source: string): ParsedTemplate {
-  const text = stripNonTemplate(source)
-  const parsed: ParsedTemplate = {
-    rel,
-    elements: [],
+interface ParsedTemplate extends ParsedTemplateSource {
+  textInputs: TemplateElement[]
+  selects: TemplateElement[]
+  textareas: TemplateElement[]
+  dsInputs: TemplateElement[]
+}
+
+/** 薄包装：在共享模板扫描结果上分桶出输入族关注的结构元素。 */
+function parseInputTemplate(rel: string, rawSource: string): ParsedTemplate {
+  const parsed = parseTemplate(rel, rawSource)
+  const out: ParsedTemplate = {
+    ...parsed,
     textInputs: [],
     selects: [],
     textareas: [],
     dsInputs: [],
   }
-  const stack: TemplateElement[] = []
-  const tagRe = /<(\/?)([A-Za-z][\w-]*)((?:"[^"]*"|'[^']*'|[^>"'])*)(\/?)>/gs
-  let m: RegExpExecArray | null
-  while ((m = tagRe.exec(text)) !== null) {
-    const [, closing, tag, rawAttrs, closeSlash] = m
-    if (closing) {
-      // 容错弹出：从栈顶向下找同名开标签（HTML 允许省略闭合的标签不会让栈错位）
-      for (let i = stack.length - 1; i >= 0; i--) {
-        if (stack[i].tag === tag) {
-          stack.length = i
-          break
-        }
-      }
-      continue
-    }
-    const line = text.slice(0, m.index).split('\n').length
-    let attrs = rawAttrs
-    let selfClosed = closeSlash === '/'
-    if (!selfClosed && /\/\s*$/.test(attrs)) {
-      selfClosed = true
-      attrs = attrs.replace(/\/\s*$/, ' ')
-    }
-    const staticClass = attrValue(attrs, 'class') ?? ''
-    const dynamicClass = attrValue(attrs, ':class') ?? attrValue(attrs, 'v-bind:class') ?? ''
-    const tokens = staticClass.split(/\s+/).filter(Boolean)
-    const el: TemplateElement = {
-      tag,
-      line,
-      tokens,
-      dynamicClass,
-      ancestors: stack.map((frame) => frame.tokens),
-      hasTextInputDescendant: false,
-    }
-    parsed.elements.push(el)
-    if (tag === 'input' && isTextLikeInput(attrs)) {
-      parsed.textInputs.push(el)
-      for (const frame of stack) {
-        if (frame.tokens.includes('ds-input')) frame.hasTextInputDescendant = true
-      }
-    }
-    if (tag === 'select') parsed.selects.push(el)
-    if (tag === 'textarea') parsed.textareas.push(el)
-    if (tag !== 'input' && tokens.includes('ds-input')) parsed.dsInputs.push(el)
-    if (!selfClosed && !VOID_TAGS.has(tag)) stack.push(el)
+  for (const el of parsed.elements) {
+    if (el.tag === 'input' && isTextLikeInput(el.attrs)) out.textInputs.push(el)
+    if (el.tag === 'select') out.selects.push(el)
+    if (el.tag === 'textarea') out.textareas.push(el)
+    if (el.tag !== 'input' && el.tokens.includes('ds-input')) out.dsInputs.push(el)
   }
-  return parsed
+  return out
 }
 
 /** 静态读数芯片：复用 .ds-input 皮肤但无 input 子节点，唯一允许的 .ds-input 非包装用法 */
 const STATIC_CHIP_ALLOWLIST = ['order-ticket__exchange']
 
-const VUE_TEMPLATES = collectFiles(SRC_ROOT, '.vue').map((file) =>
-  parseTemplate(relPath(file), readFileSync(file, 'utf8')),
+const VUE_TEMPLATES = VUE_FILES.map((file) =>
+  parseInputTemplate(relPath(file), readFileSync(file, 'utf8')),
 )
 
 interface StructureAudit {
@@ -290,7 +135,7 @@ function auditTemplateStructure(parsed: ParsedTemplate): StructureAudit {
     }
   }
   for (const el of parsed.dsInputs) {
-    if (el.hasTextInputDescendant) continue
+    if (parsed.textInputs.some((t) => t.ancestorElements.includes(el))) continue
     if (STATIC_CHIP_ALLOWLIST.some((cls) => el.tokens.includes(cls))) continue
     out.wrappers.push(
       `${rel}:${el.line}: .ds-input 元素 <${el.tag} class="${el.tokens.join(' ')}"> 不含文本类 input 子节点`,
@@ -847,7 +692,7 @@ describe('#1376 选择器触发器/选项均为原生 <button>（可聚焦/键�
 
 describe('#1376 反向自证：违规形态喂给同一判定必红', () => {
   it('结构判定：裸 input、input 自挂 ds-input、裸 select、裸 textarea 各报一类', () => {
-    const bad = parseTemplate(
+    const bad = parseInputTemplate(
       'synthetic.vue',
       `<template><div>
         <input type="text" class="ds-input" />
@@ -865,7 +710,7 @@ describe('#1376 反向自证：违规形态喂给同一判定必红', () => {
   })
 
   it('结构判定：合规包裹结构不报（复选框/radio/file 等非文本 input 不受包裹要求）', () => {
-    const good = parseTemplate(
+    const good = parseInputTemplate(
       'synthetic.vue',
       `<template><div>
         <label class="ds-check"><input type="checkbox" /></label>

@@ -1,8 +1,19 @@
 import { describe, it, expect } from 'vitest'
-import { readFileSync, readdirSync, statSync } from 'node:fs'
-import { dirname, join, extname } from 'node:path'
-import { fileURLToPath } from 'node:url'
-import postcss, { type AtRule, type Container, type Rule } from 'postcss'
+import { readFileSync } from 'node:fs'
+import type { Rule } from 'postcss'
+import {
+  SOURCE_ROOTS,
+  VUE_FILES,
+  componentsRoot,
+  decl,
+  designSection,
+  escapeRe,
+  isInsideCoarseMedia,
+  isInsideHoverMedia,
+  relPath,
+  rulesWithSelector,
+  stripNonTemplate,
+} from '@/test-utils/familySpec'
 
 // #1375：按钮与图标按钮族收敛的样式/结构回归护栏。
 // 本 spec 锁五件不变量（全部是「改回去必红」的形态）：
@@ -16,80 +27,6 @@ import postcss, { type AtRule, type Container, type Rule } from 'postcss'
 // 「按钮族」= 共享 `.ds-btn*` / `.ds-link-btn*` 家族 + 下文本票保留的本地类（几何钩子/豁免按钮）。
 // 页签（#1378）、选择器/下拉/日期时间选择器（#1376）、菜单项（共享菜单模式）与
 // 复选/单选/开关/滑块（#1377）的 hover 不在本票范围。
-
-const SPEC_DIR = dirname(fileURLToPath(import.meta.url))
-const CSS_DIR = join(SPEC_DIR, '..')
-const SRC_ROOT = join(CSS_DIR, '..', '..')
-const REPO_ROOT = join(SRC_ROOT, '..', '..', '..', '..')
-const COMPONENTS_CSS = join(CSS_DIR, 'components.css')
-const DESIGN_MD = join(REPO_ROOT, 'DESIGN.md')
-
-function collectFiles(dir: string, suffix: string, out: string[] = []): string[] {
-  for (const name of readdirSync(dir)) {
-    if (name === 'node_modules' || name === 'dist' || name === '__tests__') continue
-    const full = join(dir, name)
-    if (statSync(full).isDirectory()) collectFiles(full, suffix, out)
-    else if (extname(name) === suffix) out.push(full)
-  }
-  return out
-}
-
-const relPath = (file: string): string => file.slice(SRC_ROOT.length + 1).split('\\').join('/')
-
-function styleBlocks(file: string): string[] {
-  const text = readFileSync(file, 'utf8')
-  return [...text.matchAll(/<style[^>]*>([\s\S]*?)<\/style>/g)].map((m) => m[1])
-}
-
-/** 所有 CSS 来源：assets/css/*.css + 各 .vue 的 <style> 块 */
-function cssSources(): Array<{ file: string; css: string }> {
-  const out: Array<{ file: string; css: string }> = []
-  for (const file of collectFiles(CSS_DIR, '.css')) out.push({ file, css: readFileSync(file, 'utf8') })
-  for (const file of collectFiles(SRC_ROOT, '.vue')) {
-    styleBlocks(file).forEach((css, i) => out.push({ file: `${file}#style${i}`, css }))
-  }
-  return out
-}
-
-function rulesWithSelector(root: ReturnType<typeof postcss.parse>, selector: string): Rule[] {
-  const out: Rule[] = []
-  root.walkRules((rule) => {
-    if (rule.selectors.some((s) => s.trim() === selector)) out.push(rule)
-  })
-  return out
-}
-
-function decl(rule: Rule, prop: string): string | undefined {
-  let value: string | undefined
-  rule.walkDecls((d) => {
-    if (d.prop.trim().toLowerCase() === prop) value = d.value.trim()
-  })
-  return value
-}
-
-function isInsideHoverMedia(rule: Rule): boolean {
-  let parent = rule.parent as Container | undefined
-  while (parent) {
-    if (parent.type === 'atrule') {
-      const at = parent as AtRule
-      if (at.name === 'media' && /(?:any-)?hover\s*:\s*hover/.test(at.params)) return true
-    }
-    parent = (parent as { parent?: Container }).parent
-  }
-  return false
-}
-
-function isInsideCoarseMedia(rule: Rule): boolean {
-  let parent = rule.parent as Container | undefined
-  while (parent) {
-    if (parent.type === 'atrule') {
-      const at = parent as AtRule
-      if (at.name === 'media' && /pointer\s*:\s*coarse/.test(at.params)) return true
-    }
-    parent = (parent as { parent?: Container }).parent
-  }
-  return false
-}
 
 /** 按钮族类（含已转共享但仍保留的几何钩子、豁免结构按钮、CSS-only 共享按钮原子）。
  *  页签（#1378）/ 选择器（#1376）/ 菜单项（共享菜单模式）/ 复选开关（#1377）不在此列。 */
@@ -127,10 +64,6 @@ const BUTTON_FAMILY_HOVER_CLASSES = [
   'stepper',
 ] as const
 
-function escapeRe(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
-
 function touchesButtonFamily(selector: string): boolean {
   if (/\.ds-btn\b/.test(selector) || /\.ds-link-btn\b/.test(selector)) return true
   // 允许 BEM 修饰类后缀（如 `.order-ticket__submit--buy:hover`）
@@ -139,8 +72,7 @@ function touchesButtonFamily(selector: string): boolean {
 
 describe('#1375 按钮族 :hover 规则包在 @media (hover: hover) 内', () => {
   const hoverRules: Array<{ file: string; line: number; selector: string; rule: Rule }> = []
-  for (const { file, css } of cssSources()) {
-    const root = postcss.parse(css, { from: file })
+  for (const { file, root } of SOURCE_ROOTS) {
     root.walkRules((rule) => {
       const selectors = rule.selectors.map((s) => s.trim())
       if (!selectors.some((s) => s.includes(':hover'))) return
@@ -209,14 +141,6 @@ const EXEMPT_NATIVE_BUTTON_CLASSES: Record<string, string> = {
   'topbar__resource--svc': '顶栏服务状态徽章按钮修饰类（与 topbar__resource 复合）',
 }
 
-/** 去掉 script/style/HTML 注释，但保留换行以维持行号/偏移。 */
-function stripNonTemplate(source: string): string {
-  return source
-    .replace(/<script\b[\s\S]*?<\/script>/g, (m) => m.replace(/[^\n]/g, ' '))
-    .replace(/<style\b[\s\S]*?<\/style>/g, (m) => m.replace(/[^\n]/g, ' '))
-    .replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\n]/g, ' '))
-}
-
 interface ButtonTag {
   start: number
   end: number
@@ -251,7 +175,7 @@ function sharedButtonToken(tokens: string[], dynamicClass: string | null): boole
   return /(?:^|[^\w-])(?:ds-btn|ds-link-btn)(?![\w-])/.test(dynamicClass)
 }
 
-const vueFiles = collectFiles(SRC_ROOT, '.vue').map((file) => ({
+const vueFiles = VUE_FILES.map((file) => ({
   file,
   rel: relPath(file),
   template: stripNonTemplate(readFileSync(file, 'utf8')),
@@ -277,13 +201,7 @@ describe('#1375 原生 <button> 要么使用共享按钮类，要么在豁免清
   })
 
   it('豁免清单每条都有非空理由，且豁免类都在 DESIGN.md Buttons 段登记', () => {
-    const design = readFileSync(DESIGN_MD, 'utf8')
-    const heading = '### Buttons'
-    const start = design.indexOf(heading)
-    expect(start, 'DESIGN.md 缺少 ### Buttons 段').toBeGreaterThanOrEqual(0)
-    const rest = design.slice(start + heading.length)
-    const next = rest.indexOf('\n### ')
-    const section = next === -1 ? rest : rest.slice(0, next)
+    const section = designSection('### Buttons')
     const undocumented: string[] = []
     for (const [cls, reason] of Object.entries(EXEMPT_NATIVE_BUTTON_CLASSES)) {
       expect(reason.length, `豁免理由为空：${cls}`).toBeGreaterThan(0)
@@ -344,7 +262,7 @@ describe('#1375 图标按钮可访问名与 danger-icon 复合规则', () => {
 })
 
 describe('#1375 共享按钮族几何与触屏命中区保持不变', () => {
-  const root = postcss.parse(readFileSync(COMPONENTS_CSS, 'utf8'), { from: COMPONENTS_CSS })
+  const root = componentsRoot
 
   it('基础几何仍为 28px 高 / 8px 圆角 / 14px 横向内边距', () => {
     const base = rulesWithSelector(root, '.ds-btn').filter(
@@ -393,7 +311,7 @@ describe('#1375 共享按钮族几何与触屏命中区保持不变', () => {
 })
 
 describe('#1375 按钮变体禁用态语义（不可点外观 + not-allowed）', () => {
-  const root = postcss.parse(readFileSync(COMPONENTS_CSS, 'utf8'), { from: COMPONENTS_CSS })
+  const root = componentsRoot
   const variants = [
     '.ds-btn--primary',
     '.ds-btn--secondary',

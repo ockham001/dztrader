@@ -1,8 +1,27 @@
 import { describe, it, expect } from 'vitest'
-import { readFileSync, readdirSync, statSync } from 'node:fs'
-import { dirname, join, extname } from 'node:path'
-import { fileURLToPath } from 'node:url'
-import postcss, { type AtRule, type Container, type Root, type Rule } from 'postcss'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import postcss, { type Root, type Rule } from 'postcss'
+import {
+  SRC_ROOT,
+  SOURCE_ROOTS,
+  VUE_FILES,
+  attrValue,
+  componentsRoot,
+  decl,
+  designSection,
+  isInsideCoarseMedia,
+  isInsideFineMedia,
+  isInsideHoverMedia,
+  isInsideReducedMotion,
+  lastRule,
+  parseTemplate,
+  relPath,
+  rulesWithSelector,
+  styleBlocks,
+  type ParsedTemplateSource,
+  type TemplateElement,
+} from '@/test-utils/familySpec'
 
 // #1377：控件族收敛——复选框/单选框/开关/滑块 的样式与结构回归护栏。
 // 本 spec 锁七件不变量（全部「改回去必红」的形态，末尾附反向自证）：
@@ -24,100 +43,6 @@ import postcss, { type AtRule, type Container, type Root, type Rule } from 'post
 // 「开关族」= .ds-check / .ds-radio / .ds-switch / .ds-slider + 共享组件 SyncSwitch / SyncCheckbox /
 // SyncRadio + 各调用点本地 hook/composite。按钮（#1375）、输入（#1376）、页签（#1378）不在本票范围。
 
-const SPEC_DIR = dirname(fileURLToPath(import.meta.url))
-const CSS_DIR = join(SPEC_DIR, '..')
-const SRC_ROOT = join(CSS_DIR, '..', '..')
-const REPO_ROOT = join(SRC_ROOT, '..', '..', '..', '..')
-const COMPONENTS_CSS = join(CSS_DIR, 'components.css')
-const DESIGN_MD = join(REPO_ROOT, 'DESIGN.md')
-
-function collectFiles(dir: string, suffix: string, out: string[] = []): string[] {
-  for (const name of readdirSync(dir)) {
-    if (name === 'node_modules' || name === 'dist' || name === '__tests__') continue
-    const full = join(dir, name)
-    if (statSync(full).isDirectory()) collectFiles(full, suffix, out)
-    else if (extname(name) === suffix) out.push(full)
-  }
-  return out
-}
-
-const relPath = (file: string): string => file.slice(SRC_ROOT.length + 1).split('\\').join('/')
-
-function styleBlocks(file: string): string[] {
-  const text = readFileSync(file, 'utf8')
-  return [...text.matchAll(/<style[^>]*>([\s\S]*?)<\/style>/g)].map((m) => m[1])
-}
-
-/** 所有 CSS 来源：assets/css/*.css + 各 .vue 的 <style> 块 */
-function cssSources(): Array<{ file: string; css: string }> {
-  const out: Array<{ file: string; css: string }> = []
-  for (const file of collectFiles(CSS_DIR, '.css')) out.push({ file, css: readFileSync(file, 'utf8') })
-  for (const file of collectFiles(SRC_ROOT, '.vue')) {
-    styleBlocks(file).forEach((css, i) => out.push({ file: `${file}#style${i}`, css }))
-  }
-  return out
-}
-
-const SOURCE_ROOTS = cssSources().map(({ file, css }) => {
-  const [base, styleKey] = file.split('#style')
-  const rel = styleKey === undefined ? relPath(base) : `${relPath(base)}#style${styleKey}`
-  return { file, rel, isVueStyle: styleKey !== undefined, root: postcss.parse(css, { from: file }) }
-})
-
-const componentsRoot = postcss.parse(readFileSync(COMPONENTS_CSS, 'utf8'), { from: COMPONENTS_CSS })
-const designSource = readFileSync(DESIGN_MD, 'utf8')
-
-function designSection(heading: string): string {
-  const start = designSource.indexOf(heading)
-  if (start === -1) throw new Error(`DESIGN.md 缺少 ${heading} 段`)
-  const rest = designSource.slice(start + heading.length)
-  const next = rest.search(/\n### /)
-  return next === -1 ? rest : rest.slice(0, next)
-}
-
-function rulesWithSelector(root: Root, selector: string): Rule[] {
-  const out: Rule[] = []
-  root.walkRules((rule) => {
-    if (rule.selectors.some((s) => s.trim() === selector)) out.push(rule)
-  })
-  return out
-}
-
-function decl(rule: Rule | undefined, prop: string): string | undefined {
-  if (!rule) return undefined
-  let value: string | undefined
-  rule.walkDecls((d) => {
-    if (d.prop.trim().toLowerCase() === prop) value = d.value.trim()
-  })
-  return value
-}
-
-function lastRule(root: Root, selector: string, prop?: string): Rule | undefined {
-  const rules = rulesWithSelector(root, selector).filter(
-    (r) => prop === undefined || decl(r, prop) !== undefined,
-  )
-  return rules[rules.length - 1]
-}
-
-function isInsideMedia(rule: Rule, pattern: RegExp): boolean {
-  let parent = rule.parent as Container | undefined
-  while (parent) {
-    if (parent.type === 'atrule') {
-      const at = parent as AtRule
-      if (at.name === 'media' && pattern.test(at.params)) return true
-    }
-    parent = (parent as { parent?: Container }).parent
-  }
-  return false
-}
-
-const isInsideHoverMedia = (rule: Rule): boolean =>
-  isInsideMedia(rule, /(?:any-)?hover\s*:\s*hover/)
-const isInsideCoarseMedia = (rule: Rule): boolean => isInsideMedia(rule, /pointer\s*:\s*coarse/)
-const isInsideReducedMotion = (rule: Rule): boolean =>
-  isInsideMedia(rule, /prefers-reduced-motion\s*:\s*reduce/)
-const isInsideFineMedia = (rule: Rule): boolean => isInsideMedia(rule, /pointer\s*:\s*fine/)
-
 function ruleLine(rule: Rule): number {
   return rule.source?.start?.line ?? 0
 }
@@ -126,41 +51,7 @@ function ruleLine(rule: Rule): number {
 // 模板解析（剥 script/style/注释保持行号；用栈跟踪祖先 class 词）
 // ═══════════════════════════════════════════════════════════════════════════
 
-const VOID_TAGS = new Set([
-  'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta',
-  'param', 'source', 'track', 'wbr',
-])
-
-function stripNonTemplate(source: string): string {
-  return source
-    .replace(/<script\b[\s\S]*?<\/script>/g, (m) => m.replace(/[^\n]/g, ' '))
-    .replace(/<style\b[\s\S]*?<\/style>/g, (m) => m.replace(/[^\n]/g, ' '))
-    .replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\n]/g, ' '))
-}
-
-function escapeRe(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
-
-function attrValue(attrs: string, name: string): string | null {
-  const re = new RegExp(`(?:^|\\s)${escapeRe(name)}=(?:"([^"]*)"|'([^']*)')`, 's')
-  const m = re.exec(attrs)
-  return m ? (m[1] ?? m[2] ?? '') : null
-}
-
-interface TemplateElement {
-  tag: string
-  line: number
-  tokens: string[]
-  dynamicClass: string
-  attrs: string
-  ancestors: string[][]
-}
-
-interface ParsedTemplate {
-  rel: string
-  source: string
-  elements: TemplateElement[]
+interface ParsedTemplate extends ParsedTemplateSource {
   controlInputs: TemplateElement[]
   controlLabels: TemplateElement[]
 }
@@ -171,64 +62,24 @@ function inputType(attrs: string): string | null {
   return type.trim().toLowerCase()
 }
 
-/** 提取模板中的真实标签；记录每个 input 与其后的下一个标签（用于相邻兄弟/结构判定）。 */
-function parseTemplate(rel: string, rawSource: string): ParsedTemplate {
-  const text = stripNonTemplate(rawSource)
-  const parsed: ParsedTemplate = {
-    rel,
-    source: text,
-    elements: [],
-    controlInputs: [],
-    controlLabels: [],
+/** 薄包装：在共享模板扫描结果上分桶出开关族关注的控件 input 与 label。 */
+function parseToggleTemplate(rel: string, rawSource: string): ParsedTemplate {
+  const parsed = parseTemplate(rel, rawSource)
+  const out: ParsedTemplate = { ...parsed, controlInputs: [], controlLabels: [] }
+  for (const el of parsed.elements) {
+    if (el.tag === 'input') {
+      const type = inputType(el.attrs)
+      if (type === 'checkbox' || type === 'radio' || type === 'range') out.controlInputs.push(el)
+    }
+    if (el.tag === 'label' && el.tokens.some((t) => t === 'ds-check' || t === 'ds-radio' || t === 'ds-switch')) {
+      out.controlLabels.push(el)
+    }
   }
-  const stack: TemplateElement[] = []
-  const tagRe = /<(\/?)([A-Za-z][\w-]*)((?:"[^"]*"|'[^']*'|[^>"'])*)(\/?)>/gs
-  let m: RegExpExecArray | null
-  while ((m = tagRe.exec(text)) !== null) {
-    const [, closing, tag, rawAttrs, closeSlash] = m
-    if (closing) {
-      for (let i = stack.length - 1; i >= 0; i--) {
-        if (stack[i].tag === tag) {
-          stack.length = i
-          break
-        }
-      }
-      continue
-    }
-    const line = text.slice(0, m.index).split('\n').length
-    let attrs = rawAttrs
-    let selfClosed = closeSlash === '/'
-    if (!selfClosed && /\/\s*$/.test(attrs)) {
-      selfClosed = true
-      attrs = attrs.replace(/\/\s*$/, ' ')
-    }
-    const staticClass = attrValue(attrs, 'class') ?? ''
-    const dynamicClass = attrValue(attrs, ':class') ?? attrValue(attrs, 'v-bind:class') ?? ''
-    const tokens = staticClass.split(/\s+/).filter(Boolean)
-    const el: TemplateElement = {
-      tag,
-      line,
-      tokens,
-      dynamicClass,
-      attrs,
-      ancestors: stack.map((frame) => frame.tokens),
-    }
-    parsed.elements.push(el)
-    if (tag === 'input') {
-      const type = inputType(attrs)
-      if (type === 'checkbox' || type === 'radio' || type === 'range') parsed.controlInputs.push(el)
-    }
-    if (tag === 'label' && tokens.some((t) => t === 'ds-check' || t === 'ds-radio' || t === 'ds-switch')) {
-      parsed.controlLabels.push(el)
-    }
-    if (!selfClosed && !VOID_TAGS.has(tag)) stack.push(el)
-  }
-  return parsed
+  return out
 }
 
-const VUE_FILES = collectFiles(SRC_ROOT, '.vue')
 const VUE_TEMPLATES = VUE_FILES.map((file) =>
-  parseTemplate(relPath(file), readFileSync(file, 'utf8')),
+  parseToggleTemplate(relPath(file), readFileSync(file, 'utf8')),
 )
 
 const INPUT_TO_VISUAL: Record<string, { labelToken: string; visual: string }> = {
@@ -896,7 +747,7 @@ describe('#1377 基础几何保持：盒/点/开关/滑块尺寸不变', () => {
 
 describe('#1377 反向自证：违规形态喂给同一判定必红', () => {
   it('结构判定：裸 checkbox、裸 radio、无 ds-slider 的 range、错位视觉兄弟、手写 ds-switch 各报一类', () => {
-    const bad = parseTemplate(
+    const bad = parseToggleTemplate(
       'synthetic.vue',
       `<template><div>
         <input type="checkbox" />
