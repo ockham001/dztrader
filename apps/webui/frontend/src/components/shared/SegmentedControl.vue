@@ -1,4 +1,6 @@
 <script setup lang="ts" generic="T extends string | number">
+import { shouldEmitSelection } from '@/composables/selectionGuard'
+
 /**
  * SegmentedControl — 共享分段控件（模式切换），#1378。
  *
@@ -36,8 +38,7 @@ const emit = defineEmits<{
 }>()
 
 function select(option: SegmentedOption): void {
-  if (props.disabled || option.disabled) return
-  if (option.value === props.modelValue) return
+  if (!shouldEmitSelection(option, props.modelValue, props.disabled)) return
   emit('update:modelValue', option.value)
 }
 </script>

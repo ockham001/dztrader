@@ -640,7 +640,7 @@ describe('#1378 几何与禁用态保持：页签栏/页签/分段控件', () =>
     expect(decl(activeDisabledHover, 'color')).toBe('var(--text-oninvert-disabled)')
   })
 
-  it('components.css 不加新断点，且 #1376/#1377 coarse 块保持只字不动', () => {
+  it('coarse 块在文件末尾且晚于分段基础规则，#1376/#1377 coarse 块头仍在', () => {
     const source = readFileSync(join(SRC_ROOT, 'assets/css/components.css'), 'utf8')
     expect(source).toContain('#1376 控件族（输入/选择/文本域/下拉/日期时间）coarse 44px 命中区')
     expect(source).toContain('#1377 控件族（复选/单选/开关/滑块）coarse 44px 命中区')

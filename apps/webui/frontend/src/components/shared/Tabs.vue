@@ -1,4 +1,6 @@
 <script setup lang="ts" generic="T extends string">
+import { shouldEmitSelection } from '@/composables/selectionGuard'
+
 /**
  * Tabs — 共享页签条（视图分区切换），#1378。
  *
@@ -36,8 +38,7 @@ const emit = defineEmits<{
 }>()
 
 function select(item: TabItem): void {
-  if (props.disabled || item.disabled) return
-  if (item.value === props.modelValue) return
+  if (!shouldEmitSelection(item, props.modelValue, props.disabled)) return
   emit('update:modelValue', item.value)
 }
 </script>
