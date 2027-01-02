@@ -12,6 +12,7 @@ import {
   EXTENSION_FILE_ICONS,
   StrategyFileIcon,
   strategyFileIconName,
+  strategyShortcutIconName,
   strategyTabIconName,
 } from '@/components/strategy/strategyFileIcons'
 
@@ -64,6 +65,7 @@ describe('strategyFileIcons · Material Icon Theme 映射（#1374）', () => {
       ['notes.txt', 'document'],
       ['NOTES.MD', 'markdown'],
       ['src/strategies/main.py', 'python'],
+      ['/README.md', 'readme'],
     ]
     for (const [name, icon] of cases) {
       expect(strategyFileIconName(name), name).toBe(`material-${icon}`)
@@ -80,6 +82,8 @@ describe('strategyFileIcons · Material Icon Theme 映射（#1374）', () => {
     expect(strategyFileIconName('README.md', { binary: true })).toBe('material-file')
     expect(strategyFileIconName('unknown.xyz')).toBe('material-file')
     expect(strategyFileIconName('no_extension')).toBe('material-file')
+    // 隐藏文件（点号在首位）不算扩展名：`.json` 回落通用文件图标
+    expect(strategyFileIconName('.json')).toBe('material-file')
     expect(strategyFileIconName('')).toBe('material-file')
   })
 
@@ -90,6 +94,8 @@ describe('strategyFileIcons · Material Icon Theme 映射（#1374）', () => {
     expect(entryIconName({ name: 'main.py', type: 'file' }, false)).toBe('material-python')
     expect(entryIconName({ name: 'README.md', type: 'file' }, false)).toBe('material-readme')
     expect(entryIconName({ name: 'app.log', type: 'file', is_log: true }, false)).toBe('material-log')
+    expect(entryIconName({ name: 'notes.txt', type: 'file', is_log: true }, false)).toBe('material-log')
+    expect(entryIconName({ name: 'notes.log', type: 'file', is_log: false }, false)).toBe('material-log')
     expect(entryIconName({ name: 'native', type: 'file', binary: true }, false)).toBe('material-file')
   })
 
@@ -108,6 +114,18 @@ describe('strategyFileIcons · Material Icon Theme 映射（#1374）', () => {
       label: 'native_exe',
       initialEntry: { name: 'native_exe', path: 'native_exe', type: 'file', binary: true },
     })).toBe('material-file')
+    expect(strategyTabIconName({
+      source: 'path',
+      path: 'notes.txt',
+      label: 'notes.txt',
+      initialEntry: { name: 'notes.txt', path: 'notes.txt', type: 'file', is_log: true },
+    })).toBe('material-log')
+    expect(strategyTabIconName({
+      source: 'path',
+      path: 'main.py',
+      label: 'main.py',
+      initialEntry: { name: 'main.py', path: 'main.py', type: 'file', binary: true },
+    })).toBe('material-file')
     expect(strategyTabIconName({ source: 'logs', label: '日志' })).toBe('material-log')
     expect(strategyTabIconName({ source: 'kind', kind: 'readme', label: '简介' }))
       .toBe('material-readme')
@@ -115,6 +133,21 @@ describe('strategyFileIcons · Material Icon Theme 映射（#1374）', () => {
       .toBe('material-settings')
     expect(strategyTabIconName({ source: 'kind', kind: 'entry_source', label: '入口源码' }))
       .toBe('material-file')
+  })
+
+  it('已登记快捷入口图标：根内带路径按扩展名，根外按登记入口 key（简介 / 配置 / 日志 / 入口源码）', () => {
+    expect(strategyShortcutIconName({ key: 'entry_source', in_root: false }))
+      .toBe('material-file')
+    expect(strategyShortcutIconName({ key: 'config', in_root: false }))
+      .toBe('material-settings')
+    expect(strategyShortcutIconName({ key: 'readme', in_root: false }))
+      .toBe('material-readme')
+    expect(strategyShortcutIconName({ key: 'logs', in_root: false }))
+      .toBe('material-log')
+    expect(strategyShortcutIconName({ key: 'config', in_root: true, path: 'config.json' }))
+      .toBe('material-json')
+    expect(strategyShortcutIconName({ key: 'readme', in_root: true, path: 'README.md' }))
+      .toBe('material-readme')
   })
 
   it('名册：映射目标与 vendor 资产文件一一对应，LICENSE 与来源说明在位，SVG 着色且无外部引用', () => {

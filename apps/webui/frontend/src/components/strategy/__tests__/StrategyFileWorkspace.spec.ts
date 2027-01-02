@@ -391,7 +391,7 @@ describe('StrategyFileWorkspace · 根目录 / 快捷入口 / state（#1313）',
       .attributes('data-icon-name')
     expect(shortcutIcon('entry_source')).toBe('material-file')
     expect(shortcutIcon('config')).toBe('material-json')
-    expect(shortcutIcon('readme')).toBe('material-file')
+    expect(shortcutIcon('readme')).toBe('material-readme')
     expect(shortcutIcon('logs')).toBe('material-log')
 
     await w.find('[data-test="strategy-file-tree-file"][data-entry-path="strategy.py"]').trigger('click')

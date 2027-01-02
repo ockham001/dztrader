@@ -909,7 +909,7 @@ describe('StrategyFilePreview · 可编辑文本与显式保存（#1314，契约
     await settle()
     expect(entry.find('[data-test="strategy-code-viewer"]').exists()).toBe(true)
     expect(entry.find('[data-test="strategy-file-meta"] [data-icon-name]').attributes('data-icon-name'))
-      .toBe('material-python')
+      .toBe('material-file')
     expect(entry.find('[data-test="strategy-config-editor"]').exists()).toBe(false)
     expect(entry.find('[data-test="strategy-file-save"]').attributes('disabled')).toBeDefined()
     expect(entry.find('[data-test="strategy-file-readonly-reason"]').text()).toBe('该登记入口只读')

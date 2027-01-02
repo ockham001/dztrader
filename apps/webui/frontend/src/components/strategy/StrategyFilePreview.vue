@@ -37,6 +37,7 @@ import {
 import {
   StrategyFileIcon,
   strategyFileIconName,
+  strategyTabIconName,
 } from '@/components/strategy/strategyFileIcons'
 import {
   formatStrategyFileMtime,
@@ -251,6 +252,8 @@ const displayMeta = computed<DisplayMeta | null>(() => {
 
 /** 预览元数据行的文件类型图标：与文件树 / 标签页共用 `strategyFileIcons` 的单一映射 */
 const metaIconName = computed<string>(() => {
+  // 登记快捷入口没有可判扩展名的路径：与快捷入口 / kind 标签页共用同一 kind 解析
+  if (props.tab.source === 'kind') return strategyTabIconName(props.tab)
   const current = displayMeta.value
   if (!current) return ''
   return strategyFileIconName(current.name, { isLog: current.isLog, binary: current.binary })

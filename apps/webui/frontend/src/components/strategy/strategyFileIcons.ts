@@ -12,7 +12,12 @@
  */
 import { h, type FunctionalComponent } from 'vue'
 import { getIconUrl } from '@/composables/useIcon'
-import type { StrategyFileKind, StrategyWorkspaceEntry, StrategyWorkspaceShortcut } from '@/types/api'
+import type {
+  StrategyFileKind,
+  StrategyWorkspaceEntry,
+  StrategyWorkspaceShortcut,
+  StrategyWorkspaceShortcutKey,
+} from '@/types/api'
 import type { StrategyFileTab } from '@/components/strategy/strategyFileWorkspaceTypes'
 
 /** 彩色文件图标名前缀：资源位于 `public/icons/material/<id>.svg` */
@@ -55,11 +60,19 @@ const LOG_FILE_ICON = 'log'
 /** 未知扩展名 / 二进制 / 符号链接 / 无可识别类型 → 通用文件图标 id */
 const FALLBACK_FILE_ICON = 'file'
 
-/** 登记快捷入口 kind → 图标 id（根外快捷入口没有可判扩展名的路径） */
-const KIND_FILE_ICONS: Readonly<Record<StrategyFileKind, string>> = {
+/** 登记快捷入口 key → 图标 id（根外快捷入口没有可判扩展名的路径；logs 走日志图标） */
+const SHORTCUT_KEY_ICONS: Readonly<Record<StrategyWorkspaceShortcutKey, string>> = {
   entry_source: FALLBACK_FILE_ICON,
   config: 'settings',
   readme: README_FILE_ICON,
+  logs: LOG_FILE_ICON,
+}
+
+/** 登记文件 kind → 图标 id（kind 标签 / 根外快捷入口共用同一组目标） */
+const KIND_FILE_ICONS: Readonly<Record<StrategyFileKind, string>> = {
+  entry_source: SHORTCUT_KEY_ICONS.entry_source,
+  config: SHORTCUT_KEY_ICONS.config,
+  readme: SHORTCUT_KEY_ICONS.readme,
 }
 
 /** 带 `material-` 前缀的文件类型图标名 */
@@ -113,13 +126,12 @@ export function entryIconName(
   return strategyFileIconName(entry.name, { isLog: entry.is_log === true, binary: entry.binary === true })
 }
 
-/** 已登记快捷入口图标名（根内带路径按扩展名；根外日志入口 / 其余走日志 / 通用文件图标） */
+/** 已登记快捷入口图标名：根内带路径按扩展名；根外按登记入口 key（日志入口 / 简介 / 配置 / 入口源码） */
 export function strategyShortcutIconName(
-  shortcut: Pick<StrategyWorkspaceShortcut, 'kind' | 'in_root' | 'path'>,
+  shortcut: Pick<StrategyWorkspaceShortcut, 'key' | 'in_root' | 'path'>,
 ): string {
   if (shortcut.in_root && shortcut.path) return strategyFileIconName(shortcut.path)
-  if (shortcut.kind === 'log_dir') return materialFileIconName(LOG_FILE_ICON)
-  return materialFileIconName(FALLBACK_FILE_ICON)
+  return materialFileIconName(SHORTCUT_KEY_ICONS[shortcut.key] ?? FALLBACK_FILE_ICON)
 }
 
 /** 编辑器标签页图标名：路径 / 日志 / 登记快捷入口共用同一映射 */
