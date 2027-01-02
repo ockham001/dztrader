@@ -499,3 +499,25 @@ describe('MoreMenu #1380 焦点归还与触屏命中区', () => {
     expect(block).toMatch(/\.more-menu__item\s*\{[^}]*min-height:\s*44px/)
   })
 })
+
+describe('MoreMenu #1381 自定义菜单项 testId', () => {
+  it('菜单项 testId 可自定义（data-test 用自定义值）；未提供时保持 more-menu-item-<key> 默认', async () => {
+    const w = mountMenu({
+      items: [
+        { key: 'audit', label: '操作记录', icon: 'history', testId: 'strategy-file-action-audit' },
+        { key: 'trash', label: '回收站 / 历史', icon: 'Delete', testId: 'strategy-file-action-trash' },
+        { key: 'plain', label: '默认项' },
+      ],
+    })
+    await trigger(w).trigger('click')
+    expect(w.find('[data-test="strategy-file-action-audit"]').exists()).toBe(true)
+    expect(w.find('[data-test="strategy-file-action-trash"]').exists()).toBe(true)
+    expect(w.find('[data-test="more-menu-item-audit"]').exists()).toBe(false)
+    expect(w.find('[data-test="more-menu-item-plain"]').exists()).toBe(true)
+    expect(menu(w).findAll('[role="menuitem"]').map(i => i.attributes('data-test'))).toEqual([
+      'strategy-file-action-audit',
+      'strategy-file-action-trash',
+      'more-menu-item-plain',
+    ])
+  })
+})
