@@ -122,7 +122,7 @@ import {
   useTableExport,
 } from '@/composables/tableExport'
 import type { ExportColumn, ExportRunContext } from '@/composables/tableExport'
-import { formatTdPrice, tdDirectionColorClass } from '@/composables/tdOrderView'
+import { TD_DIRECTION_SORT_ORDER, formatTdPrice, tdDirectionColorClass } from '@/composables/tdOrderView'
 import {
   formatTdDate,
   mergePositionRows,
@@ -424,12 +424,10 @@ const EXPORT_CELLS: Record<string, (row: TdPositionRow) => string> = {
  */
 const COLUMN_STATE_PAGE_ID = 'trading-data:positions'
 
-/**
- * 方向枚举排序定义序（#1369；契约 rest §2.9.3 方向枚举表的列示顺序：Long / Short / Net / Unknown，
- * Unknown 末位）。与默认行序（`comparePositionRows` 的服务端文本序 Short < Unknown < Net < Long）
- * 不同：排序入口按定义序比较，降序是整列反转。
- */
-const TD_DIRECTION_SORT_ORDER = ['Long', 'Short', 'Net', 'Unknown'] as const
+// 方向枚举排序定义序（#1369；契约 rest §2.9.3）：共享常量 TD_DIRECTION_SORT_ORDER 在
+// @/composables/tdOrderView 单源定义（#1371 起仪表盘委托与交易数据页持仓共用）。与默认行序
+// （`comparePositionRows` 的服务端文本序 Short < Unknown < Net < Long）不同：排序入口按定义序
+// 比较，降序是整列反转。
 
 /**
  * 行排序（#1369；共享实现 `useTableRowSort`）：12 个数据列全部可排（含固定核心列口径），

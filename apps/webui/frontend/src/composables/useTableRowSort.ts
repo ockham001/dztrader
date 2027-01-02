@@ -39,7 +39,8 @@
  * 主键相等时恒按**业务唯一键升序**（与方向无关，沿用服务端 `ORDER BY <sort> <dir>,
  * <业务唯一键> ASC` 口径——委托 `order_id`、成交 `account_id`+`exchange_id`+`trade_id`、
  * 持仓 `account|instrument|direction`（仪表盘持仓用合并键 `account|instrument`）、资金
- * `account_id`）。因此排序键未变的行不会移动：主键与 tie-break 键都没变，比较结果恒等；
+ * `account_id`）。业务键是数值时（委托 `order_id`，SQLite 整数列）按**数值**比较，#1371 起
+ * `tieBreakOf` 接受 `string | number`；字符串业务键仍按 UTF-8 码点序。因此排序键未变的行不会移动：主键与 tie-break 键都没变，比较结果恒等；
  * WS 更新只改单元格值时底层行数组对象换新也不改变行序（实时表每帧重算 `sortedRows` 即可
  * 「按当前值实时重排」）；排序键变化的行立即按新值归位。
  *
@@ -235,6 +236,24 @@ export function normalizeRowSort(
 }
 
 /**
+ * 业务唯一键（tie-break）取值：字符串（`account|instrument`、`account_id` 等）按 UTF-8 码点序，
+ * 数值（委托 `order_id`，契约 rest §2.9.2 的整数业务键）按数值序——不得把 `10` 当文本排到 `2`
+ * 前面（SQLite `ORDER BY order_id ASC` 是整数序，#1371）。
+ */
+export type TableRowSortTieBreak = string | number
+
+/** 业务唯一键升序比较（同类型数值按数值、字符串按码点；类型不一致的防御式兜底按文本） */
+export function compareSortTieBreak(
+  left: TableRowSortTieBreak,
+  right: TableRowSortTieBreak,
+): number {
+  if (typeof left === 'number' && typeof right === 'number') {
+    return left < right ? -1 : left > right ? 1 : 0
+  }
+  return compareSortText(String(left), String(right))
+}
+
+/**
  * 纯排序：主键按方向、同值恒按业务唯一键升序（稳定 tie-break）；不修改输入。
  * 主键 / tie-break 未变的行保持原相对位置（实时表「排序键未变不移动」）。
  */
@@ -242,13 +261,13 @@ export function sortTableRows<TRow>(
   rows: readonly TRow[],
   sort: TableRowSortState,
   valueOf: (row: TRow, key: string) => TableRowSortValue,
-  tieBreakOf: (row: TRow) => string,
+  tieBreakOf: (row: TRow) => TableRowSortTieBreak,
 ): TRow[] {
   const sign = sort.dir === 'desc' ? -1 : 1
   return [...rows].sort((left, right) => {
     const primary = compareSortValues(valueOf(left, sort.key), valueOf(right, sort.key)) * sign
     if (primary !== 0) return primary
-    return compareSortText(tieBreakOf(left), tieBreakOf(right))
+    return compareSortTieBreak(tieBreakOf(left), tieBreakOf(right))
   })
 }
 
@@ -315,8 +334,8 @@ export type UseTableRowSortOptions<TRow> =
   | (UseTableRowSortBaseOptions<TRow> & {
     /** 行 + 列 key → 排序键（本地排序用） */
     valueOf: (row: TRow, key: string) => TableRowSortValue
-    /** 行 → 业务唯一键（同值 tie-break，恒升序；各表按 rest §4 口径传入） */
-    tieBreakOf: (row: TRow) => string
+    /** 行 → 业务唯一键（同值 tie-break，恒升序；数值键按数值、字符串键按码点；各表按 rest §4 口径传入） */
+    tieBreakOf: (row: TRow) => TableRowSortTieBreak
     /**
      * 服务端排序模式（#1370 游标分页表）：缺省 false = 本地排序（#1369 四张全量加载表）；
      * 为 true 时 `sortedRows` 原样返回源行数组（服务端已按 `sort`/`dir` 排好序），三态 / 持久化 /

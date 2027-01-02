@@ -28,6 +28,8 @@ import {
 } from '@/composables/tdAccountSession'
 import { formatAgeAgo } from '@/composables/format'
 import {
+  TD_DIRECTION_SORT_ORDER,
+  TD_ORDER_STATUS_SORT_ORDER,
   formatTdAvgPrice,
   formatTdPrice,
   formatTdTime,
@@ -62,8 +64,11 @@ import {
   SORT_HEADER_EXTRA_WIDTH,
   enumSortValue,
   numberSortValue,
+  serverRowSortQuery,
   textSortValue,
+  timeSortValue,
   useTableRowSort,
+  watchRowSortChange,
 } from '@/composables/useTableRowSort'
 import type { TableRowSortValue } from '@/composables/useTableRowSort'
 import { frozenColumnOffsetStyle, frozenColumnOffsets } from '@/composables/frozenColumns'
@@ -1118,31 +1123,29 @@ const canCancel = cancelDialog.canCancel
 // 两表都不再做动态首列冻结（冻结只属于固定核心首列）。
 
 /** 委托面板行视图模型（契约行 → 表格展示串；`orderRows` 逐行投影，见下） */
-const orderRows = computed<OrderPanelRow[]>(() =>
-  ordersStore.rows.slice(0, 200).map((row) => {
-    const visual = orderStatusVisual(row.status)
-    return {
-      orderId: row.order_id,
-      contract: row.instrument_id || PLACEHOLDER,
-      icon: visual.icon,
-      source: row.strategy_id || PLACEHOLDER,
-      accountId: row.account_id,
-      account: row.account_id ? tdAccountsStore.displayName(row.account_id) : PLACEHOLDER,
-      // 方向保留契约原始枚举（Long/Short/Net/Unknown）：文案与颜色类各自由单源纯函数给出
-      // （tdDirectionText / tdDirectionColorClass，#792——本视图不再自建 buy/sell/none 映射）
-      direction: row.direction,
-      filled: `${row.volume_traded}/${row.volume}`,
-      price: formatTdPrice(row.price, row.price_decimals),
-      avgPrice: formatTdAvgPrice(row.avg_price, row.avg_price_decimals),
-      time: formatTdTime(row.time),
-      tagText: tdOrderStatusText(row.status),
-      tagClass: visual.tagClass,
-      rowClass: visual.rowClass,
-      // 入口判据与「窗口是否打开」共用同一个纯函数（#788），模板里不再各写一份状态比较
-      openable: isCancelDialogOpenable(row),
-    }
-  }),
-)
+function projectOrderRow(row: TdOrderRow): OrderPanelRow {
+  const visual = orderStatusVisual(row.status)
+  return {
+    orderId: row.order_id,
+    contract: row.instrument_id || PLACEHOLDER,
+    icon: visual.icon,
+    source: row.strategy_id || PLACEHOLDER,
+    accountId: row.account_id,
+    account: row.account_id ? tdAccountsStore.displayName(row.account_id) : PLACEHOLDER,
+    // 方向保留契约原始枚举（Long/Short/Net/Unknown）：文案与颜色类各自由单源纯函数给出
+    // （tdDirectionText / tdDirectionColorClass，#792——本视图不再自建 buy/sell/none 映射）
+    direction: row.direction,
+    filled: `${row.volume_traded}/${row.volume}`,
+    price: formatTdPrice(row.price, row.price_decimals),
+    avgPrice: formatTdAvgPrice(row.avg_price, row.avg_price_decimals),
+    time: formatTdTime(row.time),
+    tagText: tdOrderStatusText(row.status),
+    tagClass: visual.tagClass,
+    rowClass: visual.rowClass,
+    // 入口判据与「窗口是否打开」共用同一个纯函数（#788），模板里不再各写一份状态比较
+    openable: isCancelDialogOpenable(row),
+  }
+}
 
 /** 委托状态图标字形（模板与列宽测量共用一份，`order-status-icon` 盒宽 12px） */
 function orderStatusIconGlyph(icon: OrderPanelRow['icon']): string {
@@ -1203,21 +1206,49 @@ const ORDER_CORE_COLUMN: DashboardColumn = {
   className: 'cell-text dashboard-panel__cell-strong',
   kind: 'code',
   cellFont: DASHBOARD_CORE_COLUMN_CELL_FONT,
+  extraHeaderWidth: SORT_HEADER_EXTRA_WIDTH,
 }
 const ORDER_CORE_COLUMNS: readonly DashboardColumn[] = [ORDER_CORE_COLUMN]
 
-/** 委托表可调静态列（默认顺序 = 声明顺序；`操作` 列按 canCancel 动态追加在末尾） */
+/** 委托表可调静态列（默认顺序 = 声明顺序；`操作` 列按 canCancel 动态追加在末尾）。
+ * 可排数据列的列元数据带 `extraHeaderWidth: SORT_HEADER_EXTRA_WIDTH`（共享排序按钮右内边距
+ * 12px 计入默认列宽，保证「声明宽 == 渲染宽」；#1371 起委托表接入行排序）；「操作」列不可排、
+ * 不带该预留。 */
 const ORDER_COLUMNS: readonly DashboardColumn[] = [
-  { key: 'source', label: '策略ID', className: 'cell-text cell-text--secondary', kind: 'text' },
-  { key: 'account', label: '账户', className: 'cell-text cell-text--secondary', kind: 'code' },
-  { key: 'direction', label: '买卖', className: 'cell-text', kind: 'integer' },
-  { key: 'filled', label: '已成/总', className: 'cell-num', kind: 'integer' },
-  { key: 'price', label: '价格', className: 'cell-num', kind: 'real' },
-  { key: 'avgPrice', label: '均价', className: 'cell-num', kind: 'real' },
-  { key: 'time', label: '时间', className: 'cell-num', kind: 'time' },
+  {
+    key: 'source', label: '策略ID', className: 'cell-text cell-text--secondary', kind: 'text',
+    extraHeaderWidth: SORT_HEADER_EXTRA_WIDTH,
+  },
+  {
+    key: 'account', label: '账户', className: 'cell-text cell-text--secondary', kind: 'code',
+    extraHeaderWidth: SORT_HEADER_EXTRA_WIDTH,
+  },
+  {
+    key: 'direction', label: '买卖', className: 'cell-text', kind: 'integer',
+    extraHeaderWidth: SORT_HEADER_EXTRA_WIDTH,
+  },
+  {
+    key: 'filled', label: '已成/总', className: 'cell-num', kind: 'integer',
+    extraHeaderWidth: SORT_HEADER_EXTRA_WIDTH,
+  },
+  {
+    key: 'price', label: '价格', className: 'cell-num', kind: 'real',
+    extraHeaderWidth: SORT_HEADER_EXTRA_WIDTH,
+  },
+  {
+    key: 'avgPrice', label: '均价', className: 'cell-num', kind: 'real',
+    extraHeaderWidth: SORT_HEADER_EXTRA_WIDTH,
+  },
+  {
+    key: 'time', label: '时间', className: 'cell-num', kind: 'time',
+    extraHeaderWidth: SORT_HEADER_EXTRA_WIDTH,
+  },
   // 状态列渲染 `.ds-tag` 药丸（10px 字号 + 6px 左右内边距）：短状态也需保留药丸宽度，
   // 显式 minWidth 是唯一列最小宽来源（列类型不参与宽度）。
-  { key: 'status', label: '状态', className: 'cell-text', kind: 'integer', minWidth: 64 },
+  {
+    key: 'status', label: '状态', className: 'cell-text', kind: 'integer', minWidth: 64,
+    extraHeaderWidth: SORT_HEADER_EXTRA_WIDTH,
+  },
 ]
 
 /** 「操作」列（行内撤单入口；仅 admin 时进入可用列集合，表头 / 数据单元格同带 op-col 钩子） */
@@ -1236,6 +1267,101 @@ const ORDER_ACTION_COLUMN: DashboardColumn = {
 const orderColumns = computed<readonly DashboardColumn[]>(() => (
   canCancel.value ? [...ORDER_COLUMNS, ORDER_ACTION_COLUMN] : ORDER_COLUMNS
 ))
+
+// === 委托表行排序（#1371；契约 rest §2.9.2 / §4「行排序」）===
+// 可排序列 = 固定核心「合约」+ 8 个可调数据列（隐藏列也计入 sortableKeys：隐藏只影响渲染，
+// 排序状态仍保留）；管理员「操作」列不可排（不进 sortableKeys，无入口、无 aria-sort）。
+//
+// 仪表盘委托是**服务端排序窗口**：开启排序时首页请求携带共享 `serverRowSortQuery` 映射出的
+// `sort`/`dir`（列 key → 服务端白名单字段见 `ORDER_SORT_FIELDS`），服务端返回排序后的前 200 条
+// （不是对已加载默认窗口做窗口内排序）；取消排序 → 请求不带 `sort`/`dir` 回默认序。
+//
+// 实时重排：本地比较器语义与服务端 rest §2.9.2 同源（数值按数值、文本按码点、枚举定义序、
+// 时间按交易日内秒、空值最小、同值 `order_id` 数值升序 tie-break），所以 WS 更新触发的重排
+// 与服务器排序口径一致：排序键未变的行不移动（只更新单元格），键变化的行即时归位；新委托经
+// WS 到达后按当前排序规则进入对应位置。展示恒取当前序前 200 条（加载窗 = 服务端排序窗 +
+// WS 增量），落在窗外的 WS 新行不会挤掉当前前 200。
+/** 委托列 key → 服务端 `sort` 白名单字段（契约 rest §2.9.2「行排序」委托白名单） */
+const ORDER_SORT_FIELDS: Readonly<Record<string, string>> = {
+  orderContract: 'instrument_id',
+  source: 'strategy_id',
+  account: 'account_id',
+  direction: 'direction',
+  // 「已成/总」列以已成数量 volume_traded 为排序键（服务端白名单列；总委托量不是单一主键）
+  filled: 'volume_traded',
+  price: 'price',
+  avgPrice: 'avg_price',
+  time: 'time',
+  status: 'status',
+}
+
+/** 委托表可排序列：固定核心「合约」+ 8 可调数据列；「操作」列不在其中 */
+const ORDER_SORTABLE_KEYS: readonly string[] = [
+  ...ORDER_CORE_COLUMNS.map(column => column.key),
+  ...ORDER_COLUMNS.map(column => column.key),
+]
+
+/**
+ * 委托列排序值（口径与服务端 rest §2.9.2 同源）：
+ * - 文本：合约 `instrument_id` / 策略 `strategy_id` / 账户 `account_id`（账户显示展示名，但排序键
+ *   与服务端白名单同源——服务端无展示名，#1370 交易委托先例）；
+ * - 枚举：买卖按 §2.9.3 方向列示顺序、状态按 §2.9.3 状态列示顺序（Unknown 最后）——顺序常量单源在
+ *   `tdOrderView` 的 `TD_DIRECTION_SORT_ORDER` / `TD_ORDER_STATUS_SORT_ORDER`；
+ * - 数字：已成取 `volume_traded`、价格取 `price`、均价取 `avg_price`；
+ * - 均价：未成交（`volume_traded=0`）按空值（与服务端 `CASE WHEN volume_traded=0 THEN NULL` 同口径）；
+ * - 时间：无日期列 → 只按交易日内秒（`(time+21600)%86400`，`time=-1` 按 -1），不按显示串；
+ * - 未知 key 兜底空文本（不抛、不抖动）。
+ */
+function orderSortValue(row: TdOrderRow, key: string): TableRowSortValue {
+  switch (key) {
+    case 'orderContract':
+      return textSortValue(row.instrument_id)
+    case 'source':
+      return textSortValue(row.strategy_id)
+    case 'account':
+      return textSortValue(row.account_id)
+    case 'direction':
+      return enumSortValue(row.direction, TD_DIRECTION_SORT_ORDER)
+    case 'filled':
+      return numberSortValue(row.volume_traded)
+    case 'price':
+      return numberSortValue(row.price)
+    case 'avgPrice':
+      return numberSortValue(row.volume_traded === 0 ? null : row.avg_price)
+    case 'time':
+      return timeSortValue(null, row.time)
+    case 'status':
+      return enumSortValue(row.status, TD_ORDER_STATUS_SORT_ORDER)
+    default:
+      return textSortValue(null)
+  }
+}
+
+const orderRowSort = useTableRowSort<TdOrderRow>({
+  pageId: 'dashboard:orders',
+  sortableKeys: ORDER_SORTABLE_KEYS,
+  rows: () => ordersStore.rows,
+  valueOf: orderSortValue,
+  // 业务唯一键 = order_id（契约 rest §2.9.2：ORDER BY <sort> <dir>, order_id ASC）——数值键按数值比较
+  tieBreakOf: row => row.order_id,
+})
+
+/** 委托表当前展示的前 200 条源行：未开启排序 = store 默认序前 200（既有行为不变）；排序时 = 当前排序序前 200 */
+const orderDisplayRows = computed<readonly TdOrderRow[]>(
+  () => orderRowSort.sortedRows.value.slice(0, 200),
+)
+
+/** 委托面板行视图模型（契约行 → 表格展示串；`orderRows` 为当前展示前 200 条的投影） */
+const orderRows = computed<OrderPanelRow[]>(() => orderDisplayRows.value.map(projectOrderRow))
+
+// 排序状态 → 服务端 sort/dir 查询参数（共享 `serverRowSortQuery`）：排序纳入查询作用域
+// （rest §2.9.2），切换 / 取消排序必须从首页重拉（`setSortQuery` 默认清旧行、丢游标、带新参数，
+// 取消时请求不带 sort/dir 回默认序）。初始恢复的持久化排序用 `reload:false` 只预置，首页请求
+// 由 onMounted 的 `ordersStore.init()` 自动携带。共享 `watchRowSortChange`（非 immediate）。
+void ordersStore.setSortQuery(serverRowSortQuery(orderRowSort.sort.value, ORDER_SORT_FIELDS), { reload: false })
+watchRowSortChange(orderRowSort, () => {
+  void ordersStore.setSortQuery(serverRowSortQuery(orderRowSort.sort.value, ORDER_SORT_FIELDS))
+})
 
 const orderColumnState = useTableColumnState<DashboardColumn, OrderPanelRow>({
   pageId: 'dashboard:orders',
@@ -2297,8 +2423,16 @@ onUnmounted(() => {
                       :style="orderColumnStyleOf(ORDER_CORE_COLUMN)"
                       :title="ORDER_CORE_COLUMN.label"
                       data-test="dashboard-orders-head-orderContract"
+                      :aria-sort="orderRowSort.ariaSortOf(ORDER_CORE_COLUMN.key)"
                     >
-                      <TableTextCell :width="orderColumnWidthOf(ORDER_CORE_COLUMN)">{{ ORDER_CORE_COLUMN.label }}</TableTextCell>
+                      <SortableColumnHeader
+                        :label="ORDER_CORE_COLUMN.label"
+                        :direction="orderRowSort.directionOf(ORDER_CORE_COLUMN.key)"
+                        test-id="dashboard-orders-sort-orderContract"
+                        @sort="orderRowSort.toggleSort(ORDER_CORE_COLUMN.key)"
+                      >
+                        <TableTextCell :width="orderColumnWidthOf(ORDER_CORE_COLUMN)">{{ ORDER_CORE_COLUMN.label }}</TableTextCell>
+                      </SortableColumnHeader>
                       <ColumnResizeHandle
                         :label="ORDER_CORE_COLUMN.label"
                         :width="orderColumnWidthOf(ORDER_CORE_COLUMN)"
@@ -2317,8 +2451,19 @@ onUnmounted(() => {
                       :style="orderColumnStyleOf(column)"
                       :data-test="`dashboard-orders-head-${column.key}`"
                       :title="column.label"
+                      :aria-sort="orderRowSort.ariaSortOf(column.key)"
                     >
-                      <TableTextCell :width="orderColumnWidthOf(column)">{{ column.label }}</TableTextCell>
+                      <SortableColumnHeader
+                        v-if="orderRowSort.isSortable(column.key)"
+                        :label="column.label"
+                        :direction="orderRowSort.directionOf(column.key)"
+                        :test-id="`dashboard-orders-sort-${column.key}`"
+                        @sort="orderRowSort.toggleSort(column.key)"
+                      >
+                        <TableTextCell :width="orderColumnWidthOf(column)">{{ column.label }}</TableTextCell>
+                      </SortableColumnHeader>
+                      <!-- 不可排序列（管理员「操作」列）：无排序入口、无 aria-sort（ariaSortOf 返回 undefined） -->
+                      <TableTextCell v-else :width="orderColumnWidthOf(column)">{{ column.label }}</TableTextCell>
                       <ColumnResizeHandle
                         :label="column.label"
                         :width="orderColumnWidthOf(column)"
@@ -2349,6 +2494,7 @@ onUnmounted(() => {
                     :tabindex="canCancel && ord.openable ? 0 : undefined"
                     :title="canCancel && ord.openable ? '双击或按 Enter 撤单' : undefined"
                     data-test="dashboard-order-row"
+                    :data-order-id="ord.orderId"
                     @dblclick="ord.openable && openCancelDialog(ord.orderId)"
                     @keydown.enter.self.prevent="ord.openable && openCancelDialog(ord.orderId)"
                   >

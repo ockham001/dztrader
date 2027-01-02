@@ -225,6 +225,22 @@ describe('sortTableRows：方向 / tie-break / 实时不移动 / 不改输入', 
     expect(desc.map(row => row.id)).toEqual(['a', 'b', 'c'])
   })
 
+  it('数值业务键 tie-break 按数值序（不是文本序）：委托 order_id 2 在 10 之前，降序时也不反转', () => {
+    interface OrderRow { id: number; price: number }
+    const rows: OrderRow[] = [
+      { id: 10, price: 3500 },
+      { id: 2, price: 3500 },
+      { id: 1, price: 3501 },
+    ]
+    const valueOfOrder = (row: OrderRow, key: string): TableRowSortValue => (
+      key === 'price' ? numberSortValue(row.price) : numberSortValue(null)
+    )
+    const asc = sortTableRows(rows, { key: 'price', dir: 'asc' }, valueOfOrder, row => row.id)
+    expect(asc.map(row => row.id)).toEqual([2, 10, 1])
+    const desc = sortTableRows(rows, { key: 'price', dir: 'desc' }, valueOfOrder, row => row.id)
+    expect(desc.map(row => row.id)).toEqual([1, 2, 10])
+  })
+
   it('空值（null）升序最前、降序最后', () => {
     const rows: Row[] = [
       { id: 'b', label: 'b', value: 2 },

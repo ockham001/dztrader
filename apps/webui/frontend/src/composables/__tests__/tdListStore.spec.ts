@@ -613,3 +613,101 @@ describe('tdListStore · preserveOrder 服务端排序合并（#1370）', () => 
     store.dispose()
   })
 })
+
+// ===== #1371：仪表盘委托实时 store 的服务端排序查询参数（setSortQuery）=====
+describe('tdListStore · 服务端排序查询参数 setSortQuery（#1371）', () => {
+  it('缺省不设排序：请求不出现 sort / dir 键；设置后首屏与翻页请求携带 sort/dir', async () => {
+    const { store, fetch } = historyStore({ date: '20261009', accounts: ['acc_a'] })
+    fetch.mockResolvedValueOnce(listResponse([row(2), row(1)], { next_cursor: 'c1' }))
+    await store.init()
+    const first = fetch.mock.calls[0][0] as Record<string, unknown>
+    expect('sort' in first).toBe(false)
+    expect('dir' in first).toBe(false)
+    expect(first).toEqual({ limit: 200, date: '20261009', accounts: undefined })
+
+    // 预置排序（不重拉）：下一次首页 / 翻页请求带 sort / dir
+    await store.setSortQuery({ sort: 'time', dir: 'asc' }, { reload: false })
+    expect(fetch).toHaveBeenCalledTimes(1)
+    fetch.mockResolvedValueOnce(listResponse([row(1)], { next_cursor: 'c2' }))
+    await store.resetAndReload()
+    expect(fetch).toHaveBeenLastCalledWith({
+      limit: 200, date: '20261009', accounts: undefined, sort: 'time', dir: 'asc',
+    })
+    fetch.mockResolvedValueOnce(listResponse([row(4)]))
+    store.prefetchIfNeeded(0)
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(3))
+    expect(fetch).toHaveBeenLastCalledWith({
+      limit: 200, cursor: 'c2', date: '20261009', accounts: undefined, sort: 'time', dir: 'asc',
+    })
+    store.dispose()
+  })
+
+  it('排序切换 = 新查询作用域：setSortQuery 默认清旧行、丢游标从首页重拉；取消排序后请求不带 sort/dir', async () => {
+    const { store, fetch } = historyStore({ date: '20261009', accounts: ['acc_a'] })
+    fetch.mockResolvedValueOnce(listResponse([row(2), row(1)], { next_cursor: 'c1' }))
+    await store.init()
+    expect(store.nextCursor.value).toBe('c1')
+
+    fetch.mockResolvedValueOnce(listResponse([row(1), row(3)]))
+    await store.setSortQuery({ sort: 'status', dir: 'desc' })
+    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(fetch).toHaveBeenLastCalledWith({
+      limit: 200, date: '20261009', accounts: undefined, sort: 'status', dir: 'desc',
+    })
+    expect(store.nextCursor.value).toBeNull()
+    expect(store.rows.value.map(item => item.order_id)).toEqual([3, 1])
+
+    // 取消排序：回默认请求（无 sort/dir 键）
+    fetch.mockResolvedValueOnce(listResponse([row(2), row(1)]))
+    await store.setSortQuery({})
+    const query = fetch.mock.calls[fetch.mock.calls.length - 1]![0] as Record<string, unknown>
+    expect('sort' in query).toBe(false)
+    expect('dir' in query).toBe(false)
+    expect(store.rows.value.map(item => item.order_id)).toEqual([2, 1])
+    store.dispose()
+  })
+
+  it('规范化：无 sort 的 dir 被忽略；同值不重复重拉；reload:false 只改状态', async () => {
+    const { store, fetch } = historyStore({ date: '20261009', accounts: ['acc_a'] })
+    fetch.mockResolvedValue(listResponse([row(1)]))
+    await store.init()
+    expect(fetch).toHaveBeenCalledTimes(1)
+
+    await store.setSortQuery({ dir: 'desc' }, { reload: false })
+    fetch.mockResolvedValueOnce(listResponse([row(1)]))
+    await store.resetAndReload()
+    const noSort = fetch.mock.calls[fetch.mock.calls.length - 1]![0] as Record<string, unknown>
+    expect('sort' in noSort).toBe(false)
+    expect('dir' in noSort).toBe(false)
+    expect(fetch).toHaveBeenCalledTimes(2)
+
+    await store.setSortQuery({ sort: 'price', dir: 'asc' }, { reload: false })
+    expect(fetch).toHaveBeenCalledTimes(2)
+    await store.setSortQuery({ sort: 'price', dir: 'asc' })
+    expect(fetch).toHaveBeenCalledTimes(2)
+    fetch.mockResolvedValueOnce(listResponse([row(2)]))
+    await store.setSortQuery({ sort: 'price', dir: 'desc' })
+    expect(fetch).toHaveBeenCalledTimes(3)
+    expect(fetch).toHaveBeenLastCalledWith({
+      limit: 200, date: '20261009', accounts: undefined, sort: 'price', dir: 'desc',
+    })
+    store.dispose()
+  })
+
+  it('实时实例（无 scope）同样透传 sort/dir（仪表盘委托实时 store 的窗口请求）', async () => {
+    const fetch = vi.fn()
+    const store = createTdListStore<TestRow>({
+      fetch: fetch as unknown as TdListStoreConfig<TestRow>['fetch'],
+      eventType: 'td_order_report',
+      keyOf: item => item.order_id,
+      capacity: 100,
+    })
+    fetch.mockResolvedValue(listResponse([row(1)]))
+    await store.setSortQuery({ sort: 'time', dir: 'desc' }, { reload: false })
+    await store.init()
+    expect(fetch).toHaveBeenCalledWith({
+      limit: 200, accounts: undefined, sort: 'time', dir: 'desc',
+    })
+    store.dispose()
+  })
+})

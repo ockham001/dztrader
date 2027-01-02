@@ -19,6 +19,8 @@
  *   （账户登出、删除、会话失效；ADR 0079 决策 2 补全面）。清行不是基线重置：不宣告空态、
  *   不触发重拉、不作废在途响应（旧快照的写回在写回处过滤）。
  * - **降级**：`available:false` 时进降级态 + 退避重试，绝不用 0 冒充数据（§5 第 13 条）。
+- **服务端排序查询参数**（#1371，契约 rest §2.9.2）：`setSortQuery` 把 `sort`/`dir` 并入 fetch
+  查询参数并（默认）作为新查询作用域重拉首页；缺省不设时请求形状与既有逐字节一致。
  */
 import { computed, ref } from 'vue'
 import type { ComputedRef, Ref } from 'vue'
@@ -95,6 +97,20 @@ export interface TdListQuery {
 }
 
 /**
+ * 可选的列表行排序查询参数（#1371；契约 rest §2.9.2「行排序」）：`sort` = 服务端白名单列名
+ * （缺省 / 空串 = 默认行序，请求里不出现该键）；`dir` = `asc` / `desc`，仅在给出 `sort` 时生效。
+ * 类型单源在本文件：`api/td.ts` 的 `TdSortedListQuery` 是它的别名，`setSortQuery` 的 fetch
+ * 透传也用它。
+ */
+export interface TdListSortQuery {
+  sort?: string
+  dir?: 'asc' | 'desc'
+}
+
+/** 列表 fetch 实际收到的查询参数：基础查询 + 可选行排序（`setSortQuery` 注入，缺省不出现排序键） */
+export type TdListSortedQuery = TdListQuery & TdListSortQuery
+
+/**
  * 查询作用域（#737 预先行）：可注入的「交易日 + 账户选项全集」。
  *
  * - `date` 缺省（null/undefined）→ 请求不带 `date`，即实时口径（服务端当前交易日）；
@@ -127,8 +143,8 @@ export type TdListEventType = 'td_order_report' | 'td_trade_report'
 
 /** 有界列表 store 的配置：同一份能力的端点/事件/键差异（#248 设计 §4.1） */
 export interface TdListStoreConfig<Row extends TdListRow> {
-  /** 拉取一页（注入 tdApi 方法） */
-  fetch: (query: TdListQuery) => Promise<TdListResponse<Row>>
+  /** 拉取一页（注入 tdApi 方法；#1371 起含 `setSortQuery` 注入的 `sort`/`dir`） */
+  fetch: (query: TdListSortedQuery) => Promise<TdListResponse<Row>>
   /**
    * WS 事件 type（td_recent 事件与实时事件同名）。
    * **可选**（#737）：缺省 = 本实例不消费任何 WS 事件（历史直查实例），
@@ -180,6 +196,13 @@ export interface TdListStoreApi<Row extends TdListRow> {
   isEmpty: ComputedRef<boolean>
   /** 设置查询作用域并（默认）丢弃游标从首页重拉（#737：切日期/切账户集） */
   setScope: (next: TdListScope, opts?: { reload?: boolean }) => Promise<void>
+  /**
+   * 设置服务端行排序查询参数（#1371；契约 rest §2.9.2：排序纳入查询作用域）。写入后由首页 /
+   * 翻页 fetch 合并进查询参数（无 `sort` 时不出现任何排序键）；默认重拉：参数实际变化时清旧行、
+   * 丢游标从首页重拉（`sort` 切换 = 新作用域）；`reload:false` 只改状态（调用方随后自行 `init()`），
+   * 同值不重复重拉。
+   */
+  setSortQuery: (query: TdListSortQuery, opts?: { reload?: boolean }) => Promise<void>
   init: () => Promise<void>
   resetAndReload: (seed?: Row[]) => Promise<void>
   /**
@@ -396,6 +419,8 @@ export function createTdListStore<Row extends TdListRow>(
   const { fetch, eventType, keyOf, capacity, scope } = config
   /** REST 排序页的源顺序开关（#1370）；缺省恒 false = 既有 sort_key 降序合并 */
   const preserveSourceOrder = config.preserveOrder ?? ((): boolean => false)
+  /** 服务端行排序查询参数（#1371；契约 rest §2.9.2）：缺省空对象 = 请求不带 sort / dir */
+  const sortQuery = ref<TdListSortQuery>({})
 
   // === 列表数据 ===
   /** 有界窗口内的行（缺省按 sort_key 字符串降序：索引 0 最新；`preserveOrder` 开启时保持服务端返回的源顺序，索引 0 为首行） */
@@ -661,6 +686,7 @@ export function createTdListStore<Row extends TdListRow>(
         limit: TD_LIST_PAGE_SIZE,
         ...(date ? { date } : {}),
         accounts: accountsParam(),
+        ...sortQuery.value,
       })
       // 请求在途时页面被卸载（dispose）或作用域已被新一轮重置（切日期）：丢弃响应，
       // 不让旧作用域的响应覆盖新作用域的状态（#737 请求代次守卫）
@@ -720,6 +746,7 @@ export function createTdListStore<Row extends TdListRow>(
         cursor: nextCursor.value,
         ...(date ? { date } : {}),
         accounts: accountsParam(),
+        ...sortQuery.value,
       })
       // 作用域已重置（切日期/切账户）或已卸载：旧游标的响应不得写回（#737）
       if (disposed || epoch !== scopeEpoch) return
@@ -926,6 +953,24 @@ export function createTdListStore<Row extends TdListRow>(
   }
 
   /**
+   * 设置服务端行排序查询参数（#1371；契约 rest §2.9.2）：`sort` 缺省时规范化为空对象（只给
+   * `dir` 被忽略——与服务端「合法 dir 无 sort 被忽略」同口径，请求里也不出现该键）；默认作为
+   * 新查询作用域重拉（`resetAndReload` 清旧行 + 丢游标），参数未变则 no-op。
+   */
+  async function setSortQuery(
+    query: TdListSortQuery,
+    opts: { reload?: boolean } = {},
+  ): Promise<void> {
+    const next: TdListSortQuery = query.sort
+      ? (query.dir ? { sort: query.sort, dir: query.dir } : { sort: query.sort })
+      : {}
+    const changed = next.sort !== sortQuery.value.sort || next.dir !== sortQuery.value.dir
+    if (changed) sortQuery.value = next
+    if (opts.reload === false || !changed) return
+    await resetAndReload()
+  }
+
+  /**
    * 设置查询作用域（#737）：写 scope 后默认「丢弃游标从首页重拉」。
    *
    * - `reload:false` 只改作用域、不发请求（调用方随后自行 `init()` 的场景）；
@@ -1002,6 +1047,7 @@ export function createTdListStore<Row extends TdListRow>(
     queryDate,
     isEmpty,
     setScope,
+    setSortQuery,
     init,
     resetAndReload,
     clearAccount,

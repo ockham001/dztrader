@@ -15,7 +15,7 @@
  * `text/plain` 解析后的本地三态判别联合（`TdSettlementStatement`）。
  */
 import { api, ApiError, requestText } from './client'
-import type { TdListQuery } from '@/composables/tdListStore'
+import type { TdListQuery, TdListSortedQuery } from '@/composables/tdListStore'
 import type {
   TdAccountsResponse,
   TdAddAccountBody,
@@ -62,16 +62,12 @@ export type TdOrdersQuery = TdSortedListQuery
  * 仅 `GET /api/td/orders` / `GET /api/td/trades` / `GET /api/td/transfers` 支持；持仓 / 资金端点
  * 忽略本参数（不分页、不在服务端排序范围）。
  *
- * - `sort`：服务端白名单列名（列 key → 白名单字段映射在各 tab 的 `SORT_FIELDS`）；缺省 / 空串 =
+ * - `sort`：服务端白名单列名（列 key → 白名单字段映射在三个 tab 的 `SORT_FIELDS` 与仪表盘委托的 `ORDER_SORT_FIELDS`（`DashboardView.vue`）；缺省 / 空串 =
  *   默认行序（请求不出现该键，既有请求形状与分页坐标不变）；未知列由服务端回 400；
  * - `dir`：`asc` / `desc`；仅在给出 `sort` 时编码（无 `sort` 时即使给了也不写该键）。
+ * 类型本体单源在 `composables/tdListStore` 的 `TdListSortedQuery`（#1371 起 `setSortQuery` 也用它）。
  */
-export type TdSortedListQuery = TdListQuery & {
-  /** 排序列名（白名单字段；缺省 = 默认行序） */
-  sort?: string
-  /** 排序方向（仅给出 `sort` 时写） */
-  dir?: 'asc' | 'desc'
-}
+export type TdSortedListQuery = TdListSortedQuery
 
 /**
  * 交易日选择器 / 历史账户列表的响应类型（#737，契约 rest §2.9.16）已收敛进 schema（#750）：
