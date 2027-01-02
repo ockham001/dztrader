@@ -130,7 +130,7 @@
 
 ## 4. 推送、PR 与合并（收尾唯一入口 `closeout.sh`）
 
-> **硬前置（#284 AC2）**：最后一轮只读验证已返回且无 BLOCKING（§1 第 11 条），所有修复已提交、`git status` 干净。未返回时先 `wait_agent` / 等 `subagent-settled` 通知，**不得先 push / 建 PR 再验**——#252 因此把一次修复放大成两个串行 CI 周期（≈56min，时间线见 §1 第 11 条）。只读验证轮模板见 [verifier-prompt.md](verifier-prompt.md) §3。
+> **硬前置（#284 AC2）**：最后一轮只读验证已返回且无 BLOCKING（§1 第 11 条），所有修复已提交、`git status` 干净（**无关未跟踪产物按 §7「非本票 / 并发会话未跟踪产物」处置**，不适用 `closeout.sh` 的 "commit your changes first" 提示）。未返回时先 `wait_agent` / 等 `subagent-settled` 通知，**不得先 push / 建 PR 再验**——#252 因此把一次修复放大成两个串行 CI 周期（≈56min，时间线见 §1 第 11 条）。只读验证轮模板见 [verifier-prompt.md](verifier-prompt.md) §3。
 
 ```bash
 ./scripts/closeout.sh <issue> --pr-body-file <body 文件> \
@@ -143,7 +143,7 @@
 
 1. **票级台账** `check_ledger.py --issue <n> --strict --closing`（R4 拍板记录三态 / R6 未勾 AC / 收尾期悬空承诺预检 #1054：活跃文档里仍以承诺语气指向本票 #n 的行，如「后续票……已由 #n 落地」——失败打印补救文案并提示提交前改为「已交付 / 现状描述」，**不 push、不建 PR**；不加 `--closing` 的 `--issue <n>` 开工检查不变，仍只做 R4/R6）；
 2. **合并授权** `check_ledger.py --issue <n> --authorization` → `auto` / `manual` / `not_required`（`not_required` 是 spec 母票的 `不需要`，**显式拒绝且绝不 arm**，spec 母票不走 `closeout.sh`，见 §6「spec 母票收口」；缺或无法识别即拒绝，补救见 §开工前置）；
-3. **前置**：当前分支必须匹配 `^<type>/issue-<n>-<slug>$`、工作区干净、**PR 标题/正文守卫先跑**（前缀 / 长度按 squash 形态折算后 ≤72、见 §6 / 无 closing keyword；复用已有 PR 时按 gh 上的实际标题同样校验；失败**不 push**）、查已有 PR（可重入）；
+3. **前置**：当前分支必须匹配 `^<type>/issue-<n>-<slug>$`、工作区干净（无关未跟踪产物按 §7「非本票 / 并发会话未跟踪产物」处置，不适用 closeout 的 "commit your changes first" 提示）、**PR 标题/正文守卫先跑**（前缀 / 长度按 squash 形态折算后 ≤72、见 §6 / 无 closing keyword；复用已有 PR 时按 gh 上的实际标题同样校验；失败**不 push**）、查已有 PR（可重入）；
 4. **验证标记**：`--review-axes` 在最终 HEAD 写两个轴的 marker；不给该参数则要求双轴标记已在 HEAD（§1 第 15 条）；
 5. **push**：内部调 `push-ticket.sh <n> -u origin <branch>`（`check-push-scope` → 双轴 marker 严格判定 → `md_lock_marker` → `git push`；逃生口 `DZ_ALLOW_UNREVIEWED_PUSH` / `DZ_ALLOW_MD_LOCK` 仅真故障时用）；
 6. **PR + 合并**：已有 PR → 复用编号；否则 `pr-create.sh`（标题/正文守卫）→ 授权 `auto` 且未 `--no-merge` → `gh pr merge <pr> --auto --squash`。
@@ -406,9 +406,14 @@ R6 跳过带 `⏳` 的未勾项——如实标注优于虚假勾选，规则必�
 
   **安全网会拦的五个形态**（括号内是 rule 名，撞上时错误文案里会带）：`--force`（`git.worktree-remove-force` 等）/ `checkout --`（`git.checkout-double-dash`）/ `checkout <ref> -- <path>`（`git.checkout-ref-path`）/ `branch -D`（`git.branch-force-delete`）/ `stash drop`。遇到就换安全路径，不要找绕过办法——**取旧版本内容用 `git show <ref>:<path> > <path>`**（#735 实测被 `git.checkout-ref-path` 拦后 6 秒改用这个即成功）。stash 里只剩那些假删除记录时，丢弃它需要人工执行（agent 侧被拦）。**删分支不靠 `-D`**：走上面「squash 合并的分支删不掉」那条的 `update-ref` 备份 + 删 head；本情形（半提交现场）先 `stash push` 保现场再删。
 
+- **非本票 / 并发会话未跟踪产物不是你的改动**（#1421；与上一条「大量纯删除」并列）。判据：`git status --porcelain` 出现**非本票**的未跟踪条目（`??`，如另一并发会话 / 用户在仓库根写入的 png 截图——#1377 收尾时根目录 9 个 png 来自并发用户会话的 Playwright 截图（browser_take_screenshot 工具），看 mtime、来源线索、是否在票面写作用域外）。**不得删除、不得提交、不得 `git clean`、不得 `git stash push --include-untracked`**（会清掉或混入别人的工作；提交无关文件或清空 `git status` 只是掩盖现场）。处置顺序：
+  1. 原样移入 `.cache/` 下专门目录保留现场（如 `.cache/unrelated-artifacts/<date>/`；#1377 先例 `.cache/root-png-artifacts/`）——**不要改内容 / 改名**，且目标 `.cache/` 不能在随后被删的 worktree 目录内（worktree 线移主仓 `.cache/`，或在 `git worktree remove` 前先拷出）；
+  2. 在 handoff / 收尾报告列出**文件清单与来源线索**（mtime、并发会话 id / 标题、生成工具等），并 `send_message` 通知 Lead，由 Lead 告知 owner / 用户；
+  3. 工作区归零后按 §4 正常走 `closeout.sh`。**不要**按 `closeout.sh` 的 `worktree is not clean; commit your changes first` 提示去提交或删除这些文件；已保存的现场（如 `.cache/root-png-artifacts/`）不追溯移动 / 删除。
+
 - 远端分支：**由仓库设置 `delete_branch_on_merge=true` 在 PR 合并时自动删除，agent 不要执行 `git push origin --delete <branch>`**（#633 C5：该命令被 DSH 沙箱 CC Safety Net 按 `git.push-delete` 硬拦，#624/#626 各白耗 1 次）。正确动作只有一条：合并后 `git ls-remote --heads origin <branch>` **复核输出为空**即完成。`gh pr merge --delete-branch` 也不必显式加（默认设置已经删）。本地分支同样不要 `git branch -D`（`git.branch-force-delete` 被拦），路径见上一条。**合并后残留有守卫**：preflight 的 `stale worktrees/branches (#676)` 步骤会按「分支名里的票号已出现在 main 提交标题筛」告警已合并票的 worktree / 本地分支（只警告不删除；清理前先按上两条确认内容已在 main，别动其它会话的现场）。
 - **UI / 进程实测起栈后立即停栈**：只要本票起过 dev 栈（`./scripts/run-dev.sh`，含 `--no-build`），收尾必须执行 `./scripts/run-dev.sh --stop` 并确认无遗留 dev 栈进程——用 `pgrep -x dztraderd` / `pgrep -x dzweb`，**不要 `pgrep -f '…dztraderd…'`**（`-f` 会命中命令行含该词的 shell/自身；`kill $(pgrep -f …)` 实测误杀沙箱内 PID 1，见 §8）。`--stop` 的停栈作用域是目标 `DZTRADER_HOME`（#1152）：默认只停该 home 的 dev 栈，`.cache/verify_run` 隔离栈与其它 worktree 的栈不会被停；确需旧的全局按名停栈才用 `--stop --all`（会停所有同名 dev 栈，打印醒目警告）。**DSH 下另起隔离验证栈时**：生命周期由 `run_in_background` 作业持有，收尾用 `job_kill`（`run-dev --stop` 与跨调用 `pgrep` 都看不到别的调用起的进程，见 §8）。#302 的 digest 里最长作业是 **11,992s（3.3h）** 的 `scripts/run-dev.sh --no-build`，比该票真实 CI（1,374s）大一个量级——报告里的「长作业」若不分归属就会把实测成本记成 wait 成本（#316 AC7）。
-- **共享工作区交还**：在 feature 分支上先 `git fetch origin main:main && git switch main`（先快进本地 main 引用再切换；`git fetch <remote> main:main` 对非快进默认拒绝，不会强推本地 main），已在 main 上则 `git pull --ff-only`——旧写法先切到旧 main 再由 pull 重放会把文件写两次，mtime 抖动让下一票 `gate.sh closing` 重编上一票改动面（#1196 现场：本机 Linux x86_64 / GCC 13 / Release 单次 `gate.sh closing` 的 build 步，日志 `.cache/gate/build-20261226-225515-7.log` 实测 429 动作 / 230 编译 / 193 链接 / 约 5.5 min）；`git status` 只允许出现**已登记的并行线**产物（没有并行线时应完全干净）。不把工作区留在 feature 分支就结束会话——会直接阻塞下一条线（本波 #91→#92：共享工作区留在 feat 分支，另一会话卡 15 分钟 + 人工介入）。
+- **共享工作区交还**：在 feature 分支上先 `git fetch origin main:main && git switch main`（先快进本地 main 引用再切换；`git fetch <remote> main:main` 对非快进默认拒绝，不会强推本地 main），已在 main 上则 `git pull --ff-only`——旧写法先切到旧 main 再由 pull 重放会把文件写两次，mtime 抖动让下一票 `gate.sh closing` 重编上一票改动面（#1196 现场：本机 Linux x86_64 / GCC 13 / Release 单次 `gate.sh closing` 的 build 步，日志 `.cache/gate/build-20261226-225515-7.log` 实测 429 动作 / 230 编译 / 193 链接 / 约 5.5 min）；`git status` 只允许出现**已登记的并行线**产物（没有并行线时应完全干净；无关未跟踪产物按上一条「非本票 / 并发会话未跟踪产物」处置，不算本票脏改）。不把工作区留在 feature 分支就结束会话——会直接阻塞下一条线（本波 #91→#92：共享工作区留在 feat 分支，另一会话卡 15 分钟 + 人工介入）。
 - 报告固定包含：审查轮数与结论、改动文件数、commit hash、CI run 链接与结论、PR 链接与 merge commit、preflight 结果、issue 状态、工作区/分支状态；**引用长作业时指名归属（起栈 / 门禁 / CI），>1h 的作业说明它为什么长**（#316 AC7）。
 
 ## 8. 本机沙箱（DSH）环境约定
