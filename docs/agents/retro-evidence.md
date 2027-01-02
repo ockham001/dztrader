@@ -167,11 +167,11 @@ python3 scripts/contract_slice.py <stem> 规则              # docs 无编号节
 
 未知契约/未知节号会 exit 1 并给候选（同父级下的兄弟节，而非全文件模糊匹配）；无编号小节按标题名切（全等 / 空白折叠 / 唯一前缀，`--outline` 列候选）；围栏代码块里的假标题不算节。
 
-`flaky-tests.md` 规则 3 已指向登记表的紧凑检索入口 `scripts/flaky_lookup.py`（本表行是 1–4 KB 长行：不要整表 dump / 不要宽关键字 grep 整行，`sed -n`、`contract_slice.py … 登记表`、宽 `git grep` 都会一次输出几十 KB）：按测试名 / 测试文件 / 关键字过滤，每命中行一条 ≤240 字符摘要（表行号 / 测试名 / 平台 / 处置摘要），命中后按摘要行首的 `L<行号>` 用 `--full <行号>` 取整行原文：
+`flaky-tests.md` 规则 3 已指向登记表的紧凑检索入口 `scripts/flaky_lookup.py`：按测试名 / 测试文件 / 关键字过滤，每命中行一条 ≤240 字符摘要（表行号 / 测试名 / 平台 / 处置摘要），命中后按摘要行首的 `L<行号>` 用 `--full <行号>` 取整行原文：
 
 ```bash
-python3 scripts/flaky_lookup.py '<测试名|测试文件|关键字>'   # 多个模式为 AND；每命中行一条 ≤240 字符摘要
-python3 scripts/flaky_lookup.py --full <行号>               # 取整行原文（不截断）；无命中 stdout 为空、exit 1
+python3 scripts/flaky_lookup.py '<测试名|测试文件|关键字>'   # 多个模式为 AND；每命中行一条 ≤240 字符摘要（无命中 stdout 为空、exit 1）
+python3 scripts/flaky_lookup.py --full <行号>               # 取整行原文（不截断）
 python3 scripts/flaky_lookup.py --help                     # 用法 / 输出格式 / 退出码
 ```
 
