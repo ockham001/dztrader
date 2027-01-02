@@ -523,6 +523,9 @@ echo "--- handoff 1280 tail ---"; tail -40 .cache/handoff/2026-12-30-1280-close.
             "python3 -m flaky_lookup",
             "python3 -m json.tool x.json",
             "python -c 'import os'",
+            "python3 script.py --version",
+            "python3 -Wignore --version",
+            "python3 -Xdev --version",
         ):
             with self.subTest(command=command):
                 self.assertFalse(retro_extract.is_read_only_command(command))
@@ -579,7 +582,9 @@ echo "--- handoff 1280 tail ---"; tail -40 .cache/handoff/2026-12-30-1280-close.
             "git -C /data/projects/dztrader diff",
             "git -C . status --porcelain",
             "git -C .agents/worktrees/fix/issue-1415-retro-readonly-classification diff --stat",
+            "git -C/data/projects/dztrader diff",
             "git -c color.ui=false diff",
+            "git -ccolor.ui=false diff",
             "git -c core.pager=cat log --oneline -4",
             "git --git-dir=.git rev-parse HEAD",
             "git --git-dir .git rev-parse HEAD",
@@ -616,6 +621,9 @@ echo "--- handoff 1280 tail ---"; tail -40 .cache/handoff/2026-12-30-1280-close.
             "git -C",
             "git -C .",
             "git -c color.ui=false",
+            "git --unknown diff",
+            "git -C /data/projects/dztrader --unknown diff",
+            "git --exec-path=/tmp diff",
         ):
             with self.subTest(command=command):
                 self.assertFalse(retro_extract.is_read_only_command(command))

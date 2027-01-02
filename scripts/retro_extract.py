@@ -733,6 +733,8 @@ def _git_args_after_read_only_globals(args: list[str]) -> list[str] | None:
         if (arg.startswith("-C") or arg.startswith("-c")) and len(arg) > 2:
             index += 1
             continue
+        if arg.startswith("-"):
+            return None  # 未知全局选项：保守判非只读（避免把 `--unknown diff` 当只读）
         break
     return args[index:]
 
@@ -740,9 +742,9 @@ def _git_args_after_read_only_globals(args: list[str]) -> list[str] | None:
 def _python_is_version_query(args: list[str]) -> bool:
     """`python` / `python3` 无脚本的 `--version`（等价 `-V`）视为无害只读（#1415）。
 
-    只认解释器自身选项：出现脚本/参数、`-c` / `-m`（含组合短选项）或取值短选项时返回
-    False——`python3 -c ...` / `python3 -m ...` 仍拒绝，`python3 script.py --version`
-    的 `--version` 属于脚本而不是解释器。
+    只认解释器自身选项：出现脚本/参数、`-c` / `-m` 与取值短选项 `-W` / `-X`（含组合与
+    粘连形态）时返回 False——`python3 -c ...` / `python3 -m ...` 仍拒绝，
+    `python3 script.py --version` 的 `--version` 属于脚本而不是解释器。
     """
     if "--version" not in args and "-V" not in args:
         return False
@@ -754,8 +756,8 @@ def _python_is_version_query(args: list[str]) -> bool:
         letters = arg[1:]
         if not letters or not letters.isalpha():
             return False  # 裸 `-` / `-W ignore` 一类保守拒绝
-        if "c" in letters or "m" in letters:
-            return False  # `-c` / `-m` 仍拒绝（含组合短选项）
+        if any(ch in letters for ch in ("c", "m", "W", "X")):
+            return False  # `-c` / `-m` 与取值短选项 `-W` / `-X` 仍拒绝（含组合/粘连）
     return True
 
 
