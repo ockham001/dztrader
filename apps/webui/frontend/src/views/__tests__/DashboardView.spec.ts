@@ -8,7 +8,11 @@ import { useTdPositionsStore } from '@/stores/tdPositions'
 import { useTdTradingAccountsStore } from '@/stores/tdTradingAccounts'
 import { useTdAccountsStore } from '@/stores/tdAccounts'
 import { useNotifyStore } from '@/stores/notify'
-import { useTdOrdersStore } from '@/stores/tdOrders'
+import {
+  __resetTdBatchSchedulerForTests,
+  __setTdBatchSchedulerForTests,
+  useTdOrdersStore,
+} from '@/stores/tdOrders'
 import { useProcessStore } from '@/stores/process'
 import { useStrategiesStore } from '@/stores/strategies'
 import { useAuthStore } from '@/stores/auth'
@@ -4595,6 +4599,576 @@ describe('DashboardView', () => {
         expect(Object.keys(positionColumnState).sort()).toEqual(['order', 'version', 'visible', 'widths'])
         w2.unmount()
       })
+    })
+  })
+
+  // ===== #1371：仪表盘委托表行排序（服务端排序窗口 + 实时重排；契约 rest §2.9.2 / §4）
+  // TDD 反向验证：本 describe 的用例先在旧实现（无排序入口 / 无 setSortQuery 透传）上取红，
+  // 再随本票改动转绿（.cache/1371/impl-orders-{red,green}.log）。
+  describe('#1371 仪表盘委托表行排序（服务端排序窗口 + 实时重排）', () => {
+    /** 行排序本地存储键（字面值，独立于实现常量；匿名无后缀 / 登录用户带 `:<user_id>`） */
+    const ROW_SORT_STORAGE_KEY = 'dztrader:table-row-sort:v1'
+    /** 委托表可排数据列（固定核心「合约」+ 8 个可调数据列；「操作」列不可排） */
+    const ORDER_SORT_KEYS = [
+      'orderContract', 'source', 'account', 'direction', 'filled',
+      'price', 'avgPrice', 'time', 'status',
+    ] as const
+    const ORDER_SORT_LABELS = ['合约', '策略ID', '账户', '买卖', '已成/总', '价格', '均价', '时间', '状态'] as const
+
+    type W = Awaited<ReturnType<typeof mountDashboard>>
+    type RowWrapper = Omit<DOMWrapper<Element>, 'exists'>
+
+    /** 当前展示的委托行 order_id 序列（DOM 顺序；`data-order-id` 钩子） */
+    function orderRowIds(wrapper: W): number[] {
+      return wrapper.findAll('[data-test="dashboard-order-row"]')
+        .map(row => Number(row.attributes('data-order-id')))
+    }
+
+    function orderRowEl(wrapper: W, orderId: number): RowWrapper {
+      const row = wrapper.findAll('[data-test="dashboard-order-row"]')
+        .find(item => item.attributes('data-order-id') === String(orderId))
+      if (!row) throw new Error(`order row not found: ${orderId}`)
+      return row
+    }
+
+    /** 委托表当前 aria-sort（th 上的可访问语义；操作列应为 undefined） */
+    function orderAriaSort(wrapper: W, key: string): string | undefined {
+      return wrapper.get(`[data-test="dashboard-orders-head-${key}"]`).attributes('aria-sort')
+    }
+
+    function orderSortIndicator(wrapper: W, key: string): string {
+      return wrapper.get(`[data-test="dashboard-orders-sort-${key}"]`).get('.ds-sort-header__indicator').text()
+    }
+
+    async function clickOrderSort(wrapper: W, key: string): Promise<void> {
+      await wrapper.get(`[data-test="dashboard-orders-sort-${key}"]`).trigger('click')
+      await nextTick()
+      await flushPromises()
+      await nextTick()
+    }
+
+    /** 列宽（px，来自 style.width；与 aria-valuenow / 数据单元格同源） */
+    function orderHeadWidth(wrapper: W, key: string): number {
+      return Number.parseFloat((wrapper.get(`[data-test="dashboard-orders-head-${key}"]`).element as HTMLElement).style.width)
+    }
+
+    /** 列状态存储页条（dashboard:orders；独立 oracle 读字面键） */
+    const columnStateMap = (suffix = ''): Record<string, Record<string, unknown>> =>
+      JSON.parse(localStorage.getItem(`${TABLE_COLUMN_STATE_STORAGE_KEY}${suffix}`) ?? '{}')
+
+    /** 最后一次请求的 query 快照 */
+    function lastCall(calls: Array<Record<string, unknown>>): Record<string, unknown> {
+      return calls[calls.length - 1]!
+    }
+
+    /** 委托 WS 批量合并的手动调度器（10Hz 定时器换成可控回调；每个用例后复位默认） */
+    let batchCallback: (() => void) | null = null
+    beforeEach(() => {
+      batchCallback = null
+      __setTdBatchSchedulerForTests({
+        set: (callback: () => void) => { batchCallback = callback; return 1 },
+        clear: () => { batchCallback = null },
+      })
+    })
+    afterEach(() => {
+      __resetTdBatchSchedulerForTests()
+      batchCallback = null
+    })
+
+    async function flushOrderBatch(): Promise<void> {
+      const callback = batchCallback
+      batchCallback = null
+      if (callback) callback()
+      await nextTick()
+      await flushPromises()
+    }
+
+    /** 登录态（带 user.id → 行排序持久化走 `:<user_id>` 命名空间） */
+    function setViewerLogin(id: number, role: 'admin' | 'user' = 'admin'): void {
+      useAuthStore().user = {
+        id,
+        username: 'viewer',
+        display_name: 'Viewer',
+        email: '',
+        role,
+        status: 'online',
+        created_at: '2026-01-01T00:00:00Z',
+      }
+    }
+
+    it('9 个数据列（含固定核心「合约」）都有排序入口与初始 aria-sort=none；操作列无入口无 aria-sort；按钮与列宽手柄同级', async () => {
+      vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([
+        order({ order_id: 1, instrument_id: 'rb2601', sort_key: 'k-1' }),
+      ]))
+      const w = await mountDashboard()
+      expect(orderRowIds(w)).toEqual([1])
+      for (const [index, key] of ORDER_SORT_KEYS.entries()) {
+        const th = w.get(`[data-test="dashboard-orders-head-${key}"]`)
+        expect(th.attributes('aria-sort'), `orders/${key} aria-sort`).toBe('none')
+        const button = w.get(`[data-test="dashboard-orders-sort-${key}"]`)
+        expect(button.element.tagName, `orders/${key} 原生 button`).toBe('BUTTON')
+        expect(button.classes(), `orders/${key} 排序按钮类`).toContain('ds-sort-header')
+        expect(button.attributes('type'), `orders/${key} type`).toBe('button')
+        expect(button.attributes('title'), `orders/${key} title`).toBe('点击排序：升序 → 降序 → 默认')
+        expect(button.attributes('data-test'), `orders/${key} data-test`).toBe(`dashboard-orders-sort-${key}`)
+        expect(button.get('.ds-sort-header__indicator').text(), `orders/${key} 指示器初始为空`).toBe('')
+        // 排序按钮与列宽手柄同级（都是 th 的直接子节点），手柄不嵌在按钮里；表头文案仍只是列标签
+        expect(button.element.parentElement, `orders/${key} 按钮挂在 th 上`).toBe(th.element)
+        expect(button.find('.ds-col-resizer').exists()).toBe(false)
+        expect(th.get(`[data-test="dashboard-orders-resize-${key}"]`).element.parentElement, `orders/${key} 手柄挂在 th 上`).toBe(th.element)
+        expect(th.text(), `orders/${key} 表头文案`).toBe(ORDER_SORT_LABELS[index])
+      }
+      // 管理员「操作」列不可排：无排序按钮、无 aria-sort
+      const opTh = w.get('[data-test="dashboard-orders-head-action"]')
+      expect(opTh.attributes('aria-sort')).toBeUndefined()
+      expect(opTh.find('.ds-sort-header').exists()).toBe(false)
+      expect(opTh.findAll('button, input')).toHaveLength(0)
+      // 未开启排序：初始请求不带 sort / dir 键（既有请求形状不变）
+      const firstQuery = vi.mocked(tdApi.getOrders).mock.calls[0]![0] as Record<string, unknown>
+      expect('sort' in firstQuery).toBe(false)
+      expect('dir' in firstQuery).toBe(false)
+      w.unmount()
+    })
+
+    it('开启排序按服务端排序窗口请求并展示前 200 条（不是窗口内排序）；三态循环；取消排序回默认请求与默认行序', async () => {
+      // 全集 250 条：默认响应窗 = ids 1..200；time = (251 - id) * 10（id 250 最早 00:00:10，id 1 最晚 00:41:40）
+      // → 按 time 升序的服务端前 200 = ids 250..51，与默认窗（1..200）不同：窗口内排序会错给出 200..1。
+      const allOrders = Array.from({ length: 250 }, (_, index) => {
+        const id = index + 1
+        return order({
+          order_id: id,
+          time: (251 - id) * 10,
+          seq: id,
+          // store 默认 sort_key 降序 = order_id 升序（默认窗前 200 展示为 1..200）
+          sort_key: String(1000 - id).padStart(4, '0'),
+        })
+      })
+      const calls: Array<Record<string, unknown>> = []
+      vi.mocked(tdApi.getOrders).mockImplementation(async (query) => {
+        calls.push({ ...(query as Record<string, unknown>) })
+        if (query?.sort === 'time') {
+          const sorted = [...allOrders].sort((a, b) => a.time - b.time || a.order_id - b.order_id)
+          const items = query.dir === 'desc' ? sorted.slice(-200).reverse() : sorted.slice(0, 200)
+          return orderListResponse(items)
+        }
+        return orderListResponse(allOrders.slice(0, 200))
+      })
+      const w = await mountDashboard()
+      // 未开启排序：默认请求不带 sort/dir；展示默认窗前 200（默认行序）
+      expect(orderRowIds(w)).toHaveLength(200)
+      expect(orderRowIds(w)).toEqual(Array.from({ length: 200 }, (_, i) => i + 1))
+      expect('sort' in calls[0]!).toBe(false)
+      expect('dir' in calls[0]!).toBe(false)
+
+      // 升序：请求携带 sort=time&dir=asc；展示服务端排序窗（ids 250..51），不是对默认窗 1..200 做窗口内排序
+      await clickOrderSort(w, 'time')
+      expect(lastCall(calls)).toMatchObject({ sort: 'time', dir: 'asc', limit: 200 })
+      expect(orderRowIds(w)).toEqual(Array.from({ length: 200 }, (_, i) => 250 - i))
+      expect(orderAriaSort(w, 'time')).toBe('ascending')
+      expect(orderSortIndicator(w, 'time')).toBe('▲')
+
+      // 降序：请求 sort=time&dir=desc；展示服务端按时间降序的前 200（ids 1..200）
+      await clickOrderSort(w, 'time')
+      expect(lastCall(calls)).toMatchObject({ sort: 'time', dir: 'desc', limit: 200 })
+      expect(orderRowIds(w)).toEqual(Array.from({ length: 200 }, (_, i) => i + 1))
+      expect(orderAriaSort(w, 'time')).toBe('descending')
+      expect(orderSortIndicator(w, 'time')).toBe('▼')
+
+      // 三态取消：请求不带 sort/dir，回默认窗与默认行序；aria-sort / 指示器复位
+      await clickOrderSort(w, 'time')
+      const last = lastCall(calls)
+      expect('sort' in last).toBe(false)
+      expect('dir' in last).toBe(false)
+      expect(orderRowIds(w)).toEqual(Array.from({ length: 200 }, (_, i) => i + 1))
+      expect(orderAriaSort(w, 'time')).toBe('none')
+      expect(orderSortIndicator(w, 'time')).toBe('')
+      w.unmount()
+    })
+
+    it('时间列按交易日内秒排序（夜盘跨午夜 21:00 在次日 01:00 前），不按显示串 / 墙钟秒；显示格式不变', async () => {
+      const e = order({ order_id: 4, time: -1, seq: 4, sort_key: 'k-4' })       // 缺失 → -1
+      const d = order({ order_id: 3, time: 64800, seq: 3, sort_key: 'k-3' })    // 18:00:00 → 0
+      const a = order({ order_id: 1, time: 75600, seq: 1, sort_key: 'k-1' })    // 21:00:00 → 10800
+      const b = order({ order_id: 2, time: 3600, seq: 2, sort_key: 'k-2' })     // 01:00:00 → 25200
+      const c = order({ order_id: 5, time: 7200, seq: 5, sort_key: 'k-5' })     // 02:00:00 → 28800
+      vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([a, b, c, d, e]))
+      const w = await mountDashboard()
+      await clickOrderSort(w, 'time')
+      // 升序：-1 → 18:00(0) → 21:00(10800) → 01:00(25200) → 02:00(28800)
+      expect(orderRowIds(w)).toEqual([4, 3, 1, 2, 5])
+      expect(w.findAll('[data-test="dashboard-orders-cell-time"]').map(td => td.text()))
+        .toEqual(['—', '18:00:00', '21:00:00', '01:00:00', '02:00:00'])
+      // 降序：整体反转（-1 回末位）
+      await clickOrderSort(w, 'time')
+      expect(orderRowIds(w)).toEqual([5, 2, 1, 3, 4])
+      expect(w.findAll('[data-test="dashboard-orders-cell-time"]').map(td => td.text()))
+        .toEqual(['02:00:00', '01:00:00', '21:00:00', '18:00:00', '—'])
+      w.unmount()
+    })
+
+    it('同值 tie-break 用 order_id 数值升序（2 在 10 之前；降序时也不反转）', async () => {
+      vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([
+        order({ order_id: 10, price: 3500, seq: 10, sort_key: 'k-10' }),
+        order({ order_id: 2, price: 3500, seq: 2, sort_key: 'k-2' }),
+        order({ order_id: 3, price: 3600, seq: 3, sort_key: 'k-3' }),
+        order({ order_id: 1, price: 3500, seq: 1, sort_key: 'k-1' }),
+      ]))
+      const w = await mountDashboard()
+      await clickOrderSort(w, 'price')
+      // 升序：3500 组按 order_id 数值序 [1, 2, 10]（文本序会得 1, 10, 2），再 3600 的 3
+      expect(orderRowIds(w)).toEqual([1, 2, 10, 3])
+      await clickOrderSort(w, 'price')
+      // 降序：3600 的 3 在前；3500 同值仍按 order_id 升序 [1, 2, 10]（不反转）
+      expect(orderRowIds(w)).toEqual([3, 1, 2, 10])
+      w.unmount()
+    })
+
+    it('枚举列按定义序排序（direction: Long/Short/Net/Unknown；status: 契约 §2.9.3 列示顺序，Unknown 最后）', async () => {
+      const rows = [
+        order({ order_id: 1, direction: 'Unknown', status: 'Unknown', seq: 1, sort_key: 'k-1' }),
+        order({ order_id: 2, direction: 'Net', status: 'Cancelled', seq: 2, sort_key: 'k-2' }),
+        order({ order_id: 3, direction: 'Long', status: 'Submitting', seq: 3, sort_key: 'k-3' }),
+        order({ order_id: 4, direction: 'Net', status: 'PartTradedCancelled', seq: 4, sort_key: 'k-4' }),
+        order({ order_id: 5, direction: 'Short', status: 'PartTraded', seq: 5, sort_key: 'k-5' }),
+        order({ order_id: 6, direction: 'Long', status: 'Rejected', seq: 6, sort_key: 'k-6' }),
+        order({ order_id: 7, direction: 'Unknown', status: 'NotTraded', seq: 7, sort_key: 'k-7' }),
+        order({ order_id: 8, direction: 'Short', status: 'AllTraded', seq: 8, sort_key: 'k-8' }),
+      ]
+      vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse(rows))
+      const w = await mountDashboard()
+      await clickOrderSort(w, 'direction')
+      // Long(3,6) → Short(5,8) → Net(2,4) → Unknown(1,7)；同组内 order_id 升序
+      expect(orderRowIds(w)).toEqual([3, 6, 5, 8, 2, 4, 1, 7])
+      await clickOrderSort(w, 'direction')
+      // 降序整列反转：Unknown → Net → Short → Long；同组 tie-break 仍升序
+      expect(orderRowIds(w)).toEqual([1, 7, 2, 4, 5, 8, 3, 6])
+      await clickOrderSort(w, 'status')
+      // Submitting(3) → NotTraded(7) → PartTraded(5) → AllTraded(8) → Cancelled(2) → Rejected(6)
+      // → PartTradedCancelled(4) → Unknown(1)
+      expect(orderRowIds(w)).toEqual([3, 7, 5, 8, 2, 6, 4, 1])
+      await clickOrderSort(w, 'status')
+      // 降序反转（Unknown 到最前）
+      expect(orderRowIds(w)).toEqual([1, 4, 6, 2, 8, 5, 7, 3])
+      w.unmount()
+    })
+
+    it('实时重排：按时间 / 合约 / 账户 / 策略 / 价格 / 买卖等稳定列排序时，成交/状态/均价更新只改单元格、不移动行', async () => {
+      const o1 = order({
+        order_id: 1, instrument_id: 'rb2601', account_id: 'acc_b', strategy_id: '/b',
+        direction: 'Long', price: 3500, time: 75600, status: 'NotTraded',
+        volume: 10, volume_traded: 0, avg_price: null, seq: 10, sort_key: 'k-1',
+      })
+      const o2 = order({
+        order_id: 2, instrument_id: 'ag2601', account_id: 'acc_a', strategy_id: '/a',
+        direction: 'Short', price: 3600, time: 3600, status: 'PartTraded',
+        volume: 10, volume_traded: 3, avg_price: 3601, seq: 11, sort_key: 'k-2',
+      })
+      const o3 = order({
+        order_id: 3, instrument_id: 'cu2601', account_id: 'acc_c', strategy_id: '/c',
+        direction: 'Net', price: 3400, time: 7200, status: 'AllTraded',
+        volume: 10, volume_traded: 10, avg_price: 3401, seq: 12, sort_key: 'k-3',
+      })
+      vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([o3, o1, o2]))
+      const w = await mountDashboard()
+      const store = useTdOrdersStore()
+      const cases: Array<{ key: string; expected: number[] }> = [
+        { key: 'time', expected: [1, 2, 3] },          // 21:00(10800) → 01:00(25200) → 02:00(28800)
+        { key: 'orderContract', expected: [2, 3, 1] }, // ag2601 < cu2601 < rb2601
+        { key: 'account', expected: [2, 1, 3] },       // account_id: acc_a < acc_b < acc_c
+        { key: 'source', expected: [2, 1, 3] },        // strategy_id: /a < /b < /c
+        { key: 'price', expected: [3, 1, 2] },         // 3400 < 3500 < 3600
+        { key: 'direction', expected: [1, 2, 3] },     // Long < Short < Net
+      ]
+      let seq = 20
+      for (const { key, expected } of cases) {
+        await clickOrderSort(w, key)
+        expect(orderRowIds(w), `按 ${key} 升序`).toEqual(expected)
+        // WS 成交 / 状态 / 均价更新（排序键未变）→ 只更新单元格、行序不动
+        store.applyOrderEvent(order({
+          ...o2, status: 'AllTraded', volume_traded: 7, avg_price: 3602, seq: seq++,
+        }))
+        await flushOrderBatch()
+        expect(orderRowIds(w), `按 ${key} 排序时成交更新不移动行`).toEqual(expected)
+      }
+      // 单元格确实是新值（不是行没更新）
+      const row2 = orderRowEl(w, 2)
+      expect(row2.get('[data-test="dashboard-orders-cell-filled"]').text()).toBe('7/10')
+      expect(row2.get('[data-test="dashboard-orders-cell-status"]').text()).toBe('全部成交')
+      expect(row2.get('[data-test="dashboard-orders-cell-avgPrice"]').text()).toBe('3602.0')
+      w.unmount()
+    })
+
+    it('实时重排：按状态 / 均价 / 已成交等可变列排序时，值变化的行立即归位（未成交均价按空值）', async () => {
+      const o1 = order({
+        order_id: 1, status: 'NotTraded', volume: 10, volume_traded: 0,
+        avg_price: 9999, seq: 10, sort_key: 'k-1',
+      })
+      // o2：已成交 3，均价 3601；o3：已成交 10，均价 3401
+      const o2 = order({
+        order_id: 2, status: 'PartTraded', volume: 10, volume_traded: 3,
+        avg_price: 3601, seq: 11, sort_key: 'k-2',
+      })
+      const o3 = order({
+        order_id: 3, status: 'AllTraded', volume: 10, volume_traded: 10,
+        avg_price: 3401, seq: 12, sort_key: 'k-3',
+      })
+      vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([o3, o1, o2]))
+      const w = await mountDashboard()
+      const store = useTdOrdersStore()
+
+      // 状态定义序：NotTraded(1) o1 → PartTraded(2) o2 → AllTraded(3) o3
+      await clickOrderSort(w, 'status')
+      expect(orderRowIds(w)).toEqual([1, 2, 3])
+      // o1 状态转 Rejected（定义序在 AllTraded 之后）→ 立即归位到末尾
+      store.applyOrderEvent(order({ ...o1, status: 'Rejected', seq: 20 }))
+      await flushOrderBatch()
+      expect(orderRowIds(w)).toEqual([2, 3, 1])
+
+      // 均价升序：o1 未成交（volume_traded=0，avg_price 非空 9999 仍按空值最小）→ o1 最前，再 o3(3401)、o2(3601)
+      await clickOrderSort(w, 'avgPrice')
+      expect(orderRowIds(w)).toEqual([1, 3, 2])
+      // o2 均价 3601 → 2000（仍已成交）→ 立即归位到 o3 之前
+      store.applyOrderEvent(order({ ...o2, avg_price: 2000, seq: 21 }))
+      await flushOrderBatch()
+      expect(orderRowIds(w)).toEqual([1, 2, 3])
+
+      // 已成交升序：o1 0 → o2 3 → o3 10；o1 成交 0 → 9 后立即归位到 o2 与 o3 之间
+      await clickOrderSort(w, 'filled')
+      expect(orderRowIds(w)).toEqual([1, 2, 3])
+      store.applyOrderEvent(order({ ...o1, status: 'Rejected', volume_traded: 9, seq: 22 }))
+      await flushOrderBatch()
+      expect(orderRowIds(w)).toEqual([2, 1, 3])
+      w.unmount()
+    })
+
+    it('新委托（WS 新业务键）按当前排序规则进入对应位置', async () => {
+      const o1 = order({ order_id: 1, time: 75600, seq: 10, sort_key: 'k-1' })
+      const o2 = order({ order_id: 2, time: 3600, seq: 11, sort_key: 'k-2' })
+      const o3 = order({ order_id: 3, time: 7200, seq: 12, sort_key: 'k-3' })
+      vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([o3, o1, o2]))
+      const w = await mountDashboard()
+      await clickOrderSort(w, 'time')
+      expect(orderRowIds(w)).toEqual([1, 2, 3]) // 21:00 → 01:00 → 02:00
+      const store = useTdOrdersStore()
+      // 新委托 order_id 4，报单时间 00:30（1800 → 交易日内秒 23400）→ 落在 21:00(10800) 与 01:00(25200) 之间
+      store.applyOrderEvent(order({
+        order_id: 4, time: 1800, seq: 50, sort_key: 'k-4', account_id: 'acc_a', date: '20260808',
+      }))
+      await flushOrderBatch()
+      expect(orderRowIds(w)).toEqual([1, 4, 2, 3])
+      expect(orderRowEl(w, 4).get('[data-test="dashboard-orders-cell-time"]').text()).toBe('00:30:00')
+      w.unmount()
+    })
+
+    it('排序窗口仍只展示前 200 条：WS 新委托落在窗内挤掉末位、落在窗外不展示', async () => {
+      const all = Array.from({ length: 200 }, (_, index) => {
+        const id = index + 1
+        return order({
+          order_id: id, time: id * 10, seq: id,
+          sort_key: String(1000 - id).padStart(4, '0'),
+        })
+      })
+      vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse(all))
+      const w = await mountDashboard()
+      await clickOrderSort(w, 'time')
+      expect(orderRowIds(w)).toEqual(Array.from({ length: 200 }, (_, i) => i + 1))
+      const store = useTdOrdersStore()
+      // 新委托报单时间 00:00:05（5 秒 → 交易日内秒 21605）早于所有已加载行（21610..23600）→ 排最前、挤掉末位 200
+      store.applyOrderEvent(order({ order_id: 301, time: 5, seq: 301, sort_key: 'k-301' }))
+      await flushOrderBatch()
+      expect(orderRowIds(w)).toHaveLength(200)
+      expect(orderRowIds(w)[0]).toBe(301)
+      expect(orderRowIds(w)).not.toContain(200)
+      const idsAfterInsert = orderRowIds(w)
+      expect(idsAfterInsert[idsAfterInsert.length - 1]).toBe(199)
+      // 再插入一条时间最晚的委托（17:00:00 → 交易日内秒 82800）→ 落在窗外，展示不变
+      store.applyOrderEvent(order({ order_id: 302, time: 61200, seq: 302, sort_key: 'k-302' }))
+      await flushOrderBatch()
+      expect(orderRowIds(w)).toEqual([301, ...Array.from({ length: 199 }, (_, i) => i + 1)])
+      w.unmount()
+    })
+
+    it('本机持久化：匿名键写 / 重挂载恢复（首个请求即带持久化排序）/ 取消清条目 / 不上行', async () => {
+      const o1 = order({ order_id: 1, time: 75600, seq: 1, sort_key: 'k-1' })
+      const o2 = order({ order_id: 2, time: 3600, seq: 2, sort_key: 'k-2' })
+      const calls: Array<Record<string, unknown>> = []
+      vi.mocked(tdApi.getOrders).mockImplementation(async (query) => {
+        calls.push({ ...(query as Record<string, unknown>) })
+        return orderListResponse([o2, o1])
+      })
+      const w = await mountDashboard()
+      expect(orderRowIds(w)).toEqual([2, 1]) // 默认 store 序：sort_key 降序 k-2 > k-1
+      await clickOrderSort(w, 'time')
+      expect(orderRowIds(w)).toEqual([1, 2])
+      expect(JSON.parse(localStorage.getItem(ROW_SORT_STORAGE_KEY) ?? '{}')).toEqual({
+        'dashboard:orders': { key: 'time', dir: 'asc' },
+      })
+      expect(lastCall(calls)).toMatchObject({ sort: 'time', dir: 'asc' })
+      expect(userPreferencesApi.put).not.toHaveBeenCalled()
+      w.unmount()
+
+      // 重新 mount（刷新）：恢复排序状态 / 指示器 / aria-sort；首页请求即携带持久化排序
+      calls.length = 0
+      const w2 = await mountDashboard()
+      expect(calls[0]).toMatchObject({ sort: 'time', dir: 'asc' })
+      expect(orderAriaSort(w2, 'time')).toBe('ascending')
+      expect(orderSortIndicator(w2, 'time')).toBe('▲')
+      expect(orderRowIds(w2)).toEqual([1, 2])
+      // 两表互不串台：其它排序列为 none
+      expect(orderAriaSort(w2, 'price')).toBe('none')
+
+      // 取消排序：请求不带 sort/dir、回默认行序；条目删空 → 整个存储键移除
+      calls.length = 0
+      await clickOrderSort(w2, 'time') // asc → desc
+      await clickOrderSort(w2, 'time') // desc → none
+      const last = lastCall(calls)
+      expect('sort' in last).toBe(false)
+      expect('dir' in last).toBe(false)
+      expect(orderRowIds(w2)).toEqual([2, 1])
+      expect(localStorage.getItem(ROW_SORT_STORAGE_KEY)).toBeNull()
+      expect(userPreferencesApi.put).not.toHaveBeenCalled()
+      w2.unmount()
+    })
+
+    it('排序持久化按用户隔离：loginAs(1) 写 :1，用户 2 读不到，切回 1 恢复；不跨设备同步', async () => {
+      const o1 = order({ order_id: 1, time: 75600, seq: 1, sort_key: 'k-1' })
+      const o2 = order({ order_id: 2, time: 3600, seq: 2, sort_key: 'k-2' })
+      vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([o2, o1]))
+      setViewerLogin(1)
+      const w1 = await mountDashboard()
+      await clickOrderSort(w1, 'time')
+      expect(orderRowIds(w1)).toEqual([1, 2])
+      expect(JSON.parse(localStorage.getItem(`${ROW_SORT_STORAGE_KEY}:1`) ?? '{}')).toEqual({
+        'dashboard:orders': { key: 'time', dir: 'asc' },
+      })
+      expect(localStorage.getItem(ROW_SORT_STORAGE_KEY)).toBeNull()
+      expect(userPreferencesApi.put).not.toHaveBeenCalled()
+      w1.unmount()
+
+      setViewerLogin(2)
+      const w2 = await mountDashboard()
+      expect(orderAriaSort(w2, 'time')).toBe('none')
+      expect(orderSortIndicator(w2, 'time')).toBe('')
+      expect(orderRowIds(w2)).toEqual([2, 1])
+      expect(localStorage.getItem(`${ROW_SORT_STORAGE_KEY}:2`)).toBeNull()
+      w2.unmount()
+
+      setViewerLogin(1)
+      const w3 = await mountDashboard()
+      expect(orderAriaSort(w3, 'time')).toBe('ascending')
+      expect(orderSortIndicator(w3, 'time')).toBe('▲')
+      expect(orderRowIds(w3)).toEqual([1, 2])
+      expect(localStorage.getItem(`${ROW_SORT_STORAGE_KEY}:1`)).not.toBeNull()
+      w3.unmount()
+    })
+
+    it('点击区与列宽手柄分离：点排序按钮不改列宽 / 不启动拖拽；点手柄不改排序状态', async () => {
+      vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([
+        order({ order_id: 1, price: 3500, seq: 1, sort_key: 'k-1' }),
+        order({ order_id: 2, price: 3400, seq: 2, sort_key: 'k-2' }),
+      ]))
+      const w = await mountDashboard()
+      const widthBefore = orderHeadWidth(w, 'price')
+      await clickOrderSort(w, 'price')
+      expect(orderRowIds(w)).toEqual([2, 1])
+      expect(orderHeadWidth(w, 'price')).toBe(widthBefore)
+      // 点排序按钮没有启动拖拽会话：此后移动鼠标不会改宽
+      window.dispatchEvent(new MouseEvent('mousemove', { clientX: 500 }))
+      await nextTick()
+      expect(orderHeadWidth(w, 'price')).toBe(widthBefore)
+      expect(columnStateMap()['dashboard:orders']).toBeUndefined()
+      // 手柄 click / mousedown 拖拽：排序状态保持
+      const resizer = w.get('[data-test="dashboard-orders-resize-price"]')
+      await resizer.trigger('click')
+      await nextTick()
+      expect(orderAriaSort(w, 'price')).toBe('ascending')
+      expect(orderSortIndicator(w, 'price')).toBe('▲')
+      resizer.element.dispatchEvent(new MouseEvent('mousedown', { clientX: 100, button: 0, bubbles: true }))
+      window.dispatchEvent(new MouseEvent('mousemove', { clientX: 140 }))
+      await nextTick()
+      expect(orderHeadWidth(w, 'price')).toBe(widthBefore + 40)
+      window.dispatchEvent(new MouseEvent('mouseup'))
+      await nextTick()
+      expect(orderAriaSort(w, 'price')).toBe('ascending')
+      expect(orderSortIndicator(w, 'price')).toBe('▲')
+      expect(orderRowIds(w)).toEqual([2, 1])
+      w.unmount()
+    })
+
+    it('排序与列定制互不干扰：排序不写列状态对象 / 不改列顺序与列宽；隐藏排序列行序保留、条目不丢；重新显示恢复指示', async () => {
+      const o1 = order({ order_id: 1, price: 3500, seq: 1, sort_key: 'k-1' })
+      const o2 = order({ order_id: 2, price: 3400, seq: 2, sort_key: 'k-2' })
+      const o3 = order({ order_id: 3, price: 3600, seq: 3, sort_key: 'k-3' })
+      vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([o3, o1, o2]))
+      const w = await mountDashboard()
+      await clickOrderSort(w, 'price')
+      expect(orderRowIds(w)).toEqual([2, 1, 3])
+      const priceWidthBefore = orderHeadWidth(w, 'price')
+      // 排序状态不进列状态对象、不写列状态键（尚未做列定制）
+      expect(columnStateMap()['dashboard:orders']).toBeUndefined()
+      expect(JSON.parse(localStorage.getItem(ROW_SORT_STORAGE_KEY) ?? '{}')).toEqual({
+        'dashboard:orders': { key: 'price', dir: 'asc' },
+      })
+
+      // 隐藏当前排序列 price：行序仍按 price 排序、表头不渲染、排序条目保留
+      await w.get('[data-test="dashboard-orders-open-column-settings"]').trigger('click')
+      await nextTick()
+      await bodyDom().get('[data-test="td-column-visible-price"]').trigger('change')
+      await nextTick()
+      await bodyDom().get('[data-test="td-column-settings-close"]').trigger('click')
+      await nextTick()
+      expect(w.find('[data-test="dashboard-orders-head-price"]').exists()).toBe(false)
+      expect(orderRowIds(w)).toEqual([2, 1, 3])
+      expect(JSON.parse(localStorage.getItem(ROW_SORT_STORAGE_KEY) ?? '{}')).toEqual({
+        'dashboard:orders': { key: 'price', dir: 'asc' },
+      })
+      // 列状态对象只有列定制字段，不含行排序信息
+      const columnState = columnStateMap()['dashboard:orders']!
+      expect(Object.keys(columnState).sort()).toEqual(['order', 'version', 'visible', 'widths'])
+      expect(JSON.stringify(columnState)).not.toContain('"sort"')
+      expect(JSON.stringify(columnState)).not.toContain('rowSort')
+
+      // 重新显示 price：aria-sort / 指示器恢复，行序 / 列宽不变
+      await w.get('[data-test="dashboard-orders-open-column-settings"]').trigger('click')
+      await nextTick()
+      await bodyDom().get('[data-test="td-column-visible-price"]').trigger('change')
+      await nextTick()
+      await bodyDom().get('[data-test="td-column-settings-close"]').trigger('click')
+      await nextTick()
+      expect(orderAriaSort(w, 'price')).toBe('ascending')
+      expect(orderSortIndicator(w, 'price')).toBe('▲')
+      expect(orderHeadWidth(w, 'price')).toBe(priceWidthBefore)
+      expect(orderRowIds(w)).toEqual([2, 1, 3])
+      w.unmount()
+    })
+
+    it('隐藏的排序列状态保留（读取时保留），重新显示后恢复排序；排序不改变固定核心列是否可排', async () => {
+      localStorage.setItem(TABLE_COLUMN_STATE_STORAGE_KEY, JSON.stringify({
+        'dashboard:orders': {
+          version: TABLE_COLUMN_STATE_VERSION,
+          order: ['source', 'account', 'direction', 'filled', 'price', 'avgPrice', 'time', 'status'],
+          visible: ['source', 'account', 'direction', 'filled', 'avgPrice', 'time', 'status'],
+          widths: { price: 150 },
+        },
+      }))
+      localStorage.setItem(ROW_SORT_STORAGE_KEY, JSON.stringify({
+        'dashboard:orders': { key: 'price', dir: 'desc' },
+      }))
+      vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([
+        order({ order_id: 1, instrument_id: 'rb2601', price: 3500, seq: 1, sort_key: 'k-1' }),
+        order({ order_id: 2, instrument_id: 'ag2601', price: 3400, seq: 2, sort_key: 'k-2' }),
+        order({ order_id: 3, instrument_id: 'cu2601', price: 3600, seq: 3, sort_key: 'k-3' }),
+      ]))
+      const w = await mountDashboard()
+      // price 隐藏但持久化排序仍保留（降序 3600 → 3500 → 3400）
+      expect(w.find('[data-test="dashboard-orders-head-price"]').exists()).toBe(false)
+      expect(orderRowIds(w)).toEqual([3, 1, 2])
+      // 固定核心列「合约」仍可排（核心列不进列设置，但可参与行排序）
+      expect(orderAriaSort(w, 'orderContract')).toBe('none')
+      await clickOrderSort(w, 'orderContract')
+      expect(orderRowIds(w)).toEqual([2, 3, 1]) // ag2601 < cu2601 < rb2601
+      expect(orderAriaSort(w, 'orderContract')).toBe('ascending')
+      w.unmount()
     })
   })
 
