@@ -585,7 +585,8 @@ function directoryContainsProtected(dirPath: string): boolean {
   const prefix = `${dirPath}/`
   for (const entries of Object.values(entriesByDir.value)) {
     for (const entry of entries) {
-      if (entry.path.startsWith(prefix) && entry.registered === true) return true
+      if (entry.path.startsWith(prefix)
+        && (entry.registered === true || entry.is_log === true)) return true
     }
   }
   return false
@@ -857,16 +858,15 @@ function deleteConfirmMessage(entry: StrategyWorkspaceEntry): string {
     return `将删除已登记文件「${entry.name}」，策略登记路径将失效；将移入回收站，可恢复。`
   }
   if (entry.type === 'directory') {
-    const extra = directoryContainsProtected(entry.path) ? '（目录内含已登记项）' : ''
+    const extra = directoryContainsProtected(entry.path) ? '（目录内含受保护项）' : ''
     return `将递归删除目录「${entry.name}」及其全部内容${extra}；将移入回收站，可恢复。`
   }
   return `确认删除「${entry.name}」？将移入回收站，可恢复。`
 }
 
 function deleteNeedsConfirm(entry: StrategyWorkspaceEntry): boolean {
-  return entry.type === 'directory'
-    ? directoryContainsProtected(entry.path)
-    : isProtectedEntry(entry)
+  return isProtectedEntry(entry)
+    || (entry.type === 'directory' && directoryContainsProtected(entry.path))
 }
 
 function openDeleteDialog(entry: StrategyWorkspaceEntry): void {

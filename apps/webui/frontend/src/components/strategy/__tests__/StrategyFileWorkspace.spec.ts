@@ -1031,7 +1031,15 @@ describe('StrategyFileWorkspace · 状态矩阵、只读边界与静态约束（
       expect(workspaceSource, `工作区应接入 #1315 API ${writeApi}`).toContain(writeApi)
     }
     expect(workspaceSource, '工作区不得再接入已退役的 filesMove').not.toContain('filesMove')
-    expect(workspaceSource, '工作区不得再提供跨目录移动入口').not.toContain('移动')
+    for (const retiredMove of [
+      '/files/move',
+      'strategy-file-move-dialog',
+      'strategy-file-move-target',
+      'strategy-file-move-submit',
+      'strategy-file-move-cancel',
+    ]) {
+      expect(workspaceSource, `工作区不得再提供跨目录移动入口 ${retiredMove}`).not.toContain(retiredMove)
+    }
     for (const label of ['上传', '删除', '新建', '重命名', '下载']) {
       expect(workspaceSource, `工作区应包含文件管理文案「${label}」`).toContain(label)
     }
@@ -1786,6 +1794,43 @@ describe('StrategyFileWorkspace · 文件管理（#1315，契约 rest §2.14 / �
     expect(strategiesApi.filesDelete).toHaveBeenLastCalledWith('stg_alpha', { path: 'docs' })
     expect(w.find('[data-test="strategy-file-tab"][data-tab-key="path:docs/guide.md"]').exists()).toBe(false)
     expect(w.findAll('[data-test="strategy-file-tab"]')).toHaveLength(0)
+  })
+
+  it('删除受保护目录：目录本身是登记目录或目录内含未标 registered 的 .log 子项时首轮即带 confirm=true', async () => {
+    vi.mocked(strategiesApi.files).mockImplementation(async (_id, opts) => {
+      const path = opts?.path ?? ''
+      if (path === '') {
+        return listResp('', [
+          dir('logs_root', 'logs_root', { registered: true }),
+          dir('docs', 'docs'),
+        ], { state: 'writable' })
+      }
+      if (path === 'docs') {
+        return listResp('docs', [
+          entry({ name: 'old.log', path: 'docs/old.log', size: 10, is_log: true }),
+        ], { state: 'writable' })
+      }
+      return listResp(path, [], { state: 'writable' })
+    })
+    const w = mountWorkspace()
+    await settle()
+    // 目录本身是登记目录（registered=true）：删除首轮带 confirm:true
+    await clickRowMenuItem(w, 'logs_root', 'delete')
+    expect(confirmDialog(w).exists()).toBe(true)
+    vi.mocked(strategiesApi.filesDelete).mockResolvedValueOnce({ ok: true })
+    await clickTest(w, 'strategy-file-confirm-ok')
+    await settle()
+    expect(strategiesApi.filesDelete).toHaveBeenCalledWith('stg_alpha', { path: 'logs_root', confirm: true })
+    // 目录内含未标 registered 的 .log 子项：同样首轮带 confirm:true
+    await w.find('[data-test="strategy-file-tree-dir"][data-entry-path="docs"]').trigger('click')
+    await settle()
+    await clickRowMenuItem(w, 'docs', 'delete')
+    expect(confirmDialog(w).exists()).toBe(true)
+    expect(w.find('[data-test="strategy-file-confirm-message"]').text()).toContain('目录内含受保护项')
+    vi.mocked(strategiesApi.filesDelete).mockResolvedValueOnce({ ok: true })
+    await clickTest(w, 'strategy-file-confirm-ok')
+    await settle()
+    expect(strategiesApi.filesDelete).toHaveBeenLastCalledWith('stg_alpha', { path: 'docs', confirm: true })
   })
 
   it('删除失败：保持树不变、不 reload，显示可读错误（不暴露机器码）', async () => {

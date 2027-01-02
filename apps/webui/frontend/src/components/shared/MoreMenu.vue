@@ -11,8 +11,8 @@
  *   即将被移除的菜单项（见 `useFocusTrap` 调用方约定）；
  * - ArrowDown/ArrowUp/Home/End 在可用项间移动焦点（禁用项跳过）。
  *
- * 菜单用 `position: fixed` + 按触发器 rect 计算定位：调用方（交易账户卡片行）位于
- * `.ds-table-card`（`overflow-x: auto`）内，绝对定位的下拉会被表格裁切。定位值逐实例
+ * 菜单用 `position: fixed` + 按触发器 rect 计算定位：调用方（交易账户卡片行、策略文件
+ * 工作区行等）位于 `overflow` 容器（如 `.ds-table-card`）内，绝对定位的下拉会被裁切。定位值逐实例
  * 计算后经由 computed `:style` 绑定（不是静态字面量）；#1380 增强：
  * - 靠底边时向上翻转（先量菜单高度，下方放不下且上方更宽裕 → 放到触发器上方）；
  * - 水平 / 垂直都夹在视口内（8px 边距）；窗口 resize / 滚动时重新计算；
