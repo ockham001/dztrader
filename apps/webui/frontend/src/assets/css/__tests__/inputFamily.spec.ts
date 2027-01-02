@@ -348,15 +348,15 @@ describe('#1376 结构：文本类 input / select / textarea 收敛到共享类'
 const LOCAL_HOOKS: Record<string, string> = {
   'data-view__filter-input': '数据浏览器过滤输入框包装层（24px 紧凑过滤字段）',
   'data-view__filter-select': '数据浏览器过滤运算符选择器包装层（24px 紧凑过滤字段）',
-  'shm-num-input': '高级段 SHM 内联数值输入包装层（72px 紧凑数字字段）',
-  'fe-address-input': '前置地址行内可编辑输入包装层（24px 行内编辑）',
+  'shm-num-input': '高级段 SHM 内联数值输入包装层（72×18px 紧凑数字字段）',
+  'fe-address-input': '前置地址行内可编辑输入包装层（20px 行内编辑，几何与 base 实测一致）',
   'strategy-console__textarea': '策略控制台终端字体文本域（等宽终端排版）',
   'strategy-file-workspace__filter': '策略文件工作区搜索输入包装层宽度 hook',
   'strategy-file-workspace__action-input': '策略文件工作区动作输入宽度 hook（含上传 file input）',
   'td-settlement__select': '结算页账户选择器宽度 hook（min-width: 200px）',
   'import-wizard__date-input': '导入向导日期输入宽度 hook',
-  'log-filter__keyword': '日志过滤关键词输入弹性宽度 hook',
   'log-viewer__search': '日志查看器搜索框弹性宽度 hook',
+  'um-search-input': '用户管理搜索框最大宽度 hook（.filter-bar 下覆盖媒体查询放开规则）',
   'risk-threshold__input': '风险阈值输入最大宽度 hook',
   'settings-view__num': '设置页内联数值输入宽度 hook',
   'dialog-row__control': '弹窗行控制列 flex hook（输入包装层）',
@@ -658,6 +658,23 @@ describe('#1376 共享输入/选择/文本域几何保持不变', () => {
         `${selector} 的 height`,
       ).toBe('32px')
     }
+  })
+
+  it('紧凑本地 hook 的桌面外高保持 base 实测值（shm 18px / fe-address 20px / data-view filter 24px）', () => {
+    const expectDesktopHeight = (selector: string, height: string, relPart: string) => {
+      const candidates = rulesAcross(selector).filter(
+        ({ rel, rule }) =>
+          rel.includes(relPart) && !isInsideCoarseMedia(rule) && decl(rule, 'height') !== undefined,
+      )
+      expect(candidates.length, `缺 ${relPart} ${selector} 的桌面 height 规则`).toBeGreaterThan(0)
+      const rule = candidates[candidates.length - 1].rule
+      expect(decl(rule, 'height'), `${relPart} ${selector} height`).toBe(height)
+      expect(decl(rule, 'min-height'), `${relPart} ${selector} min-height`).toBe(height)
+    }
+    expectDesktopHeight('.shm-num-input', '18px', 'components/marketSources/CtpCard.vue')
+    expectDesktopHeight('.shm-num-input', '18px', 'views/SettingsView.vue')
+    expectDesktopHeight('.fe-address-input', '20px', 'components/marketSources/FrontendTable.vue')
+    expectDesktopHeight('.data-view__filter-input', '24px', 'views/DataView.vue')
   })
 })
 

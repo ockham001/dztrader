@@ -610,14 +610,15 @@ function onSubParamBlur(s: MarketSourceView, key: SubParamKey, event: Event): vo
   display: inline-flex;
   vertical-align: middle;
   width: 72px;
-  height: 22px;
-  min-height: 22px;
-  padding: 0 var(--spacer-4);
+  /* 桌面外高保持旧裸 input 实测的 18px（#1376 审查 B1）：1px 边框×2 + 1px 内边距×2 + normal 行高 */
+  height: 18px;
+  min-height: 18px;
+  padding: var(--spacer-1) var(--spacer-4);
   border-radius: var(--radius-4);
   font-family: var(--code-editor-font-family);
   font-variant-numeric: tabular-nums;
   font-size: var(--body-sm-font-size);
-  line-height: var(--body-sm-line-height);
+  line-height: normal;
 }
 .preload-list { margin-top: var(--spacer-4); }
 .preload-item { display: flex; align-items: center; gap: var(--spacer-8); height: 30px; padding: 0 var(--spacer-4); border-radius: var(--radius-6); }

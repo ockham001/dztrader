@@ -394,7 +394,7 @@ function formatTs(ts: string): string {
             </div>
             <div class="log-filter__field">
               <label class="log-filter__field-label" for="log-filter-keyword">关键字</label>
-              <div class="ds-input log-filter__keyword">
+              <div class="ds-input">
                 <input
                   id="log-filter-keyword"
                   type="text"

@@ -364,14 +364,15 @@ function onFrontendAddressBlur(
    及全站 :focus-visible 环接管，本地只留几何/排版 hook */
 .fe-address-input {
   width: 100%;
-  height: 24px;
-  min-height: 24px;
+  /* 桌面外高保持旧裸 input 实测的 20px（#1376 审查 B1）：1px 边框×2 + 2px 内边距×2 + normal 行高 */
+  height: 20px;
+  min-height: 20px;
   padding: var(--spacer-2) var(--spacer-6);
   border-radius: var(--radius-4);
   font-family: var(--code-editor-font-family);
   font-variant-numeric: tabular-nums;
   font-size: var(--body-sm-font-size);
-  line-height: var(--body-sm-line-height);
+  line-height: normal;
 }
 
 /* Dialog form */
