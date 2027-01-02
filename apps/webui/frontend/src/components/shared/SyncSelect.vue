@@ -154,8 +154,10 @@ onUnmounted(() => {
   transition: border-color 120ms ease, background 120ms ease;
 }
 
-.ds-sync-select__trigger:hover {
-  border-color: var(--border-neutral-l2);
+@media (hover: hover) {
+  .ds-sync-select__trigger:hover {
+    border-color: var(--border-neutral-l2);
+  }
 }
 
 .ds-sync-select__trigger:disabled {
@@ -236,8 +238,10 @@ onUnmounted(() => {
   transition: background 120ms ease;
 }
 
-.ds-sync-select__item:hover {
-  background: var(--bg-overlay-l2);
+@media (hover: hover) {
+  .ds-sync-select__item:hover {
+    background: var(--bg-overlay-l2);
+  }
 }
 
 .ds-sync-select__item.is-selected {

@@ -286,19 +286,22 @@ watch(
              （与委托 / 成交 / 持仓 / 资金 / 转账流水 tab 同一惯例） -->
         <div v-if="hasAccounts" class="td-settlement__account">
           <label class="td-settlement__account-label" for="td-settlement-account">账户</label>
-          <select
-            id="td-settlement-account"
-            class="ds-select td-settlement__select"
-            data-test="td-settlement-account"
-            :value="selectedAccount"
-            @change="handleAccountChange"
-          >
-            <option
-              v-for="account in accountOptions"
-              :key="account"
-              :value="account"
-            >{{ accountLabel(account) }}</option>
-          </select>
+          <div class="ds-select-wrap td-settlement__select">
+            <select
+              id="td-settlement-account"
+              class="ds-select"
+              data-test="td-settlement-account"
+              :value="selectedAccount"
+              @change="handleAccountChange"
+            >
+              <option
+                v-for="account in accountOptions"
+                :key="account"
+                :value="account"
+              >{{ accountLabel(account) }}</option>
+            </select>
+            <Icon name="chevron_down_large" :size="16" class="ds-select__icon" />
+          </div>
         </div>
       </div>
       <div class="td-settlement__toolbar-right">
@@ -427,6 +430,7 @@ watch(
   color: var(--text-secondary);
 }
 
+/* 账户下拉包裹层几何 hook：皮肤/焦点/禁用由共享 .ds-select-wrap 与 .ds-select 接管 */
 .td-settlement__select {
   min-width: 200px;
 }

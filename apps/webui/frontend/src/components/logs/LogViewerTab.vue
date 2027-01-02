@@ -394,7 +394,7 @@ function formatTs(ts: string): string {
             </div>
             <div class="log-filter__field">
               <label class="log-filter__field-label" for="log-filter-keyword">关键字</label>
-              <div class="ds-input log-filter__keyword">
+              <div class="ds-input">
                 <input
                   id="log-filter-keyword"
                   type="text"
@@ -612,10 +612,6 @@ function formatTs(ts: string): string {
   min-width: 120px;
 }
 
-.log-viewer__search input {
-  height: 32px;
-}
-
 .log-viewer__info {
   font-size: var(--font-size-10);
   color: var(--text-tertiary);
@@ -802,12 +798,6 @@ function formatTs(ts: string): string {
   font-size: var(--body-xs-font-size);
   line-height: var(--body-xs-line-height);
   color: var(--text-secondary);
-}
-
-.log-filter__keyword input {
-  height: 32px;
-  width: 100%;
-  box-sizing: border-box;
 }
 
 /* chips 一行：不换行 + 横向滚动（条件多时也不把查看器推高） */

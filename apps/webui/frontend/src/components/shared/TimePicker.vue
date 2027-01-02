@@ -252,8 +252,10 @@ onUnmounted(() => {
   transition: border-color 0.12s ease, background 0.12s ease;
 }
 
-.ds-timepicker__trigger:hover {
-  border-color: var(--border-neutral-l2);
+@media (hover: hover) {
+  .ds-timepicker__trigger:hover {
+    border-color: var(--border-neutral-l2);
+  }
 }
 
 .ds-timepicker__trigger:focus {
@@ -382,8 +384,10 @@ onUnmounted(() => {
   transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
 }
 
-.ds-timepicker__item:hover {
-  background: var(--bg-overlay-l2);
+@media (hover: hover) {
+  .ds-timepicker__item:hover {
+    background: var(--bg-overlay-l2);
+  }
 }
 
 .ds-timepicker__item.is-selected {

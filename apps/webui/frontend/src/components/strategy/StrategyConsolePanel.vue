@@ -640,7 +640,7 @@ function formatTimestamp(ts: number): string {
       <textarea
         :id="inputFieldId"
         v-model="inputText"
-        class="strategy-console__textarea"
+        class="ds-textarea strategy-console__textarea"
         data-test="strategy-console-input"
         rows="3"
         placeholder="Enter 换行，Ctrl/Cmd+Enter 发送"
@@ -880,28 +880,16 @@ function formatTimestamp(ts: number): string {
   font-weight: var(--font-weight-medium);
 }
 
+/* 终端字体文本域：皮肤与焦点/禁用交互由共享 .ds-textarea 接管，本地只留几何/排版 hook */
 .strategy-console__textarea {
   width: 100%;
   min-height: 4.5rem;
   padding: var(--spacer-6) var(--spacer-8);
-  border: 1px solid var(--border-neutral-l2);
   border-radius: var(--radius-sm);
-  background: var(--bg-base-secondary);
-  color: var(--text-default);
   font-family: var(--code-terminal-font-family);
   font-size: var(--code-terminal-font-size);
   line-height: var(--code-terminal-line-height);
   resize: vertical;
-}
-
-.strategy-console__textarea:focus-visible {
-  outline: var(--border-width-focus) solid var(--border-focus);
-  outline-offset: 2px;
-}
-
-.strategy-console__textarea:disabled {
-  opacity: 0.6;
-  cursor: not-allowed;
 }
 
 .strategy-console__input-reason {

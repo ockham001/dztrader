@@ -400,16 +400,22 @@ function onSubParamBlur(s: MarketSourceView, key: SubParamKey, event: Event): vo
               页大小：<span>{{ shmCfg ? `${shmCfg.page_size_mb} MB` : '—' }}</span>
             </span>
             <label class="gateway-info__item" :for="fieldId('shm-check-interval')">周期检查间隔(分)：
-              <input :id="fieldId('shm-check-interval')" class="shm-num-input" type="number" :value="shmCfg?.check_interval_min ?? ''"
-                :disabled="src.shmConfigPending" @blur="onShmNumBlur('check_interval_min', $event)">
+              <span class="ds-input shm-num-input">
+                <input :id="fieldId('shm-check-interval')" type="number" :value="shmCfg?.check_interval_min ?? ''"
+                  :disabled="src.shmConfigPending" @blur="onShmNumBlur('check_interval_min', $event)">
+              </span>
             </label>
             <label class="gateway-info__item" :for="fieldId('shm-check-pages')">检查预载页数：
-              <input :id="fieldId('shm-check-pages')" class="shm-num-input" type="number" :value="shmCfg?.check_pages ?? ''"
-                :disabled="src.shmConfigPending" @blur="onShmNumBlur('check_pages', $event)">
+              <span class="ds-input shm-num-input">
+                <input :id="fieldId('shm-check-pages')" type="number" :value="shmCfg?.check_pages ?? ''"
+                  :disabled="src.shmConfigPending" @blur="onShmNumBlur('check_pages', $event)">
+              </span>
             </label>
             <label class="gateway-info__item" :for="fieldId('shm-check-bytes')">检查预载字节：
-              <input :id="fieldId('shm-check-bytes')" class="shm-num-input" type="number" :value="shmCfg?.check_bytes ?? ''"
-                :disabled="src.shmConfigPending" @blur="onShmNumBlur('check_bytes', $event)">
+              <span class="ds-input shm-num-input">
+                <input :id="fieldId('shm-check-bytes')" type="number" :value="shmCfg?.check_bytes ?? ''"
+                  :disabled="src.shmConfigPending" @blur="onShmNumBlur('check_bytes', $event)">
+              </span>
             </label>
           </div>
           <div class="preload-list">
@@ -420,12 +426,16 @@ function onSubParamBlur(s: MarketSourceView, key: SubParamKey, event: Event): vo
             <div v-for="[time, pt] in preloadEntries" :key="time" class="preload-item">
               <span class="preload-item__time">{{ time }}</span>
               <label class="preload-item__field" :for="fieldId(`preload-${time}-pages`)">页
-                <input :id="fieldId(`preload-${time}-pages`)" class="shm-num-input" type="number" :value="pt.pages"
-                  :disabled="src.shmConfigPending" @blur="onPreloadBlur(time, 'pages', $event)">
+                <span class="ds-input shm-num-input">
+                  <input :id="fieldId(`preload-${time}-pages`)" type="number" :value="pt.pages"
+                    :disabled="src.shmConfigPending" @blur="onPreloadBlur(time, 'pages', $event)">
+                </span>
               </label>
               <label class="preload-item__field" :for="fieldId(`preload-${time}-bytes`)">字节
-                <input :id="fieldId(`preload-${time}-bytes`)" class="shm-num-input" type="number" :value="pt.bytes"
-                  :disabled="src.shmConfigPending" @blur="onPreloadBlur(time, 'bytes', $event)">
+                <span class="ds-input shm-num-input">
+                  <input :id="fieldId(`preload-${time}-bytes`)" type="number" :value="pt.bytes"
+                    :disabled="src.shmConfigPending" @blur="onPreloadBlur(time, 'bytes', $event)">
+                </span>
               </label>
               <button
                 class="ds-btn ds-btn--tertiary ds-btn--sm ds-btn--icon ds-btn--danger-icon preload-item__remove"
@@ -595,15 +605,21 @@ function onSubParamBlur(s: MarketSourceView, key: SubParamKey, event: Event): vo
 .sub-params__field .ds-input { flex: 1; min-width: 0; }
 .sub-params__field .ds-input input { font-family: var(--code-editor-font-family); font-variant-numeric: tabular-nums; }
 
-/* 高级段: SHM 数字输入（无边框内联风格, 聚焦显现）与预加载点行 */
+/* 高级段: SHM 数字输入（内联紧凑字段）——皮肤与交互由共享 .ds-input 接管，本地只留几何/排版 hook */
 .shm-num-input {
-  width: 72px; padding: var(--spacer-1) var(--spacer-4); font-size: var(--body-sm-font-size);
-  font-family: var(--code-editor-font-family); font-variant-numeric: tabular-nums;
-  color: var(--text-secondary); background: transparent;
-  border: 1px solid transparent; border-radius: var(--radius-4);
+  display: inline-flex;
+  vertical-align: middle;
+  width: 72px;
+  /* 桌面外高保持旧裸 input 实测的 18px（#1376 审查 B1）：1px 边框×2 + 1px 内边距×2 + normal 行高 */
+  height: 18px;
+  min-height: 18px;
+  padding: var(--spacer-1) var(--spacer-4);
+  border-radius: var(--radius-4);
+  font-family: var(--code-editor-font-family);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--body-sm-font-size);
+  line-height: normal;
 }
-.shm-num-input:focus { border-color: var(--border-neutral-l1); background: var(--bg-base-secondary); }
-.shm-num-input:disabled { opacity: 0.6; }
 .preload-list { margin-top: var(--spacer-4); }
 .preload-item { display: flex; align-items: center; gap: var(--spacer-8); height: 30px; padding: 0 var(--spacer-4); border-radius: var(--radius-6); }
 .preload-item:hover { background: var(--bg-overlay-l1); }
@@ -648,5 +664,9 @@ function onSubParamBlur(s: MarketSourceView, key: SubParamKey, event: Event): vo
   .source-card__header { gap: var(--spacer-8); padding: var(--spacer-12); }
   .source-card__body { padding: 0 var(--spacer-12) var(--spacer-12); }
   .card-section__row { flex-wrap: wrap; }
+}
+
+@media (pointer: coarse) {
+  .shm-num-input { min-height: 44px; height: auto; }
 }
 </style>

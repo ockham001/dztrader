@@ -2448,7 +2448,11 @@ describe('DataView（#1230 过滤行压缩与日期提示迁移）', () => {
         ?? table.columns.find(c => c.type === 'text'))!.name
       const input = wrapper.find(`[data-test="data-filter-input-${column}"]`)
       expect(input.exists()).toBe(true)
-      expect(input.classes()).toContain('data-view__filter-input')
+      // #1376：本地过滤 hook 改挂 .ds-input 包裹层，input 自身不再挂本地类
+      expect(input.classes()).not.toContain('data-view__filter-input')
+      const inputWrap = input.element.closest('.data-view__filter-input')
+      expect(inputWrap).not.toBeNull()
+      expect(inputWrap!.classList.contains('ds-input')).toBe(true)
       expect(wrapper.find('.data-view__filter-dates').exists()).toBe(false)
       expect(wrapper.find('.data-view__filter-hint').exists()).toBe(false)
 
@@ -2475,7 +2479,12 @@ describe('DataView（#1230 过滤行压缩与日期提示迁移）', () => {
     expect(inputRule).not.toContain('flex: 1 1 0')
     expect(inputRule).toContain('height: 24px')
 
-    const selectRule = styleRuleBody('.data-view__filter-select')
+    // #1376：24px 紧凑几何落在内层 .ds-select 上，包装层只留宽度 hook
+    const selectWrapRule = styleRuleBody('.data-view__filter-select')
+    expect(selectWrapRule).toContain('width: 100%')
+    expect(selectWrapRule).toContain('min-width: 0')
+
+    const selectRule = styleRuleBody('.data-view__filter-select .ds-select')
     expect(selectRule).toContain('height: 24px')
 
     const rangeInputRule = styleRuleBody('.data-view__filter-range .data-view__filter-input')

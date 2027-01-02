@@ -102,7 +102,7 @@ describe('FrontendTable', () => {
     const src = sourceWith()
     const w = mount(FrontendTable, { props: { source: src, broker }, global: { stubs } })
 
-    const address = w.findAll('.fe-address-input')[0]
+    const address = w.findAll('.fe-address-input input')[0]
     await address.setValue('tcp://1.2.3.4:10212')
     await address.trigger('blur')
 
@@ -117,7 +117,7 @@ describe('FrontendTable', () => {
     const src = sourceWith()
     const w = mount(FrontendTable, { props: { source: src, broker }, global: { stubs } })
 
-    const address = w.findAll('.fe-address-input')[0]
+    const address = w.findAll('.fe-address-input input')[0]
     await address.setValue('tcp://1.2.3.4:10211')
     await address.trigger('blur')
 

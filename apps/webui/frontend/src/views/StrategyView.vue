@@ -18,6 +18,7 @@
  */
 import { computed, onMounted, ref, watch } from 'vue'
 import Modal from '@/components/shared/Modal.vue'
+import Icon from '@/components/shared/Icon.vue'
 import ColumnResizeHandle from '@/components/shared/ColumnResizeHandle.vue'
 import TableTextCell from '@/components/shared/TableTextCell.vue'
 import StrategyConsoleSettings from '@/components/strategy/StrategyConsoleSettings.vue'
@@ -940,18 +941,21 @@ function closeConsoleSettings(): void {
         <div class="strategy-form__row">
           <label class="strategy-form__label" :for="fieldId('add-md-source')">行情源 *</label>
           <div class="strategy-form__control">
-            <select
-              :id="fieldId('add-md-source')"
-              v-model="addForm.md_source"
-              class="ds-select"
-              :disabled="addLocked"
-              data-test="add-md-source-select"
-            >
-              <option value="" disabled>请选择已注册行情源</option>
-              <option v-for="option in mdSourceOptions" :key="option.name" :value="option.name">
-                {{ option.name }}（{{ option.running ? '运行中' : '未运行' }}）
-              </option>
-            </select>
+            <div class="ds-select-wrap">
+              <select
+                :id="fieldId('add-md-source')"
+                v-model="addForm.md_source"
+                class="ds-select"
+                :disabled="addLocked"
+                data-test="add-md-source-select"
+              >
+                <option value="" disabled>请选择已注册行情源</option>
+                <option v-for="option in mdSourceOptions" :key="option.name" :value="option.name">
+                  {{ option.name }}（{{ option.running ? '运行中' : '未运行' }}）
+                </option>
+              </select>
+              <Icon name="chevron_down_large" :size="16" class="ds-select__icon" />
+            </div>
             <p
               v-if="!mdSourcesReady"
               class="strategy-form__hint"
@@ -1220,21 +1224,24 @@ function closeConsoleSettings(): void {
         <div class="strategy-form__row">
           <label class="strategy-form__label" :for="fieldId('edit-md-source')">行情源 *</label>
           <div class="strategy-form__control">
-            <select
-              :id="fieldId('edit-md-source')"
-              v-model="editForm.md_source"
-              class="ds-select"
-              :disabled="editLocked"
-              data-test="edit-md-source-select"
-            >
-              <option
-                v-for="option in editMdSourceOptions"
-                :key="option.name"
-                :value="option.name"
+            <div class="ds-select-wrap">
+              <select
+                :id="fieldId('edit-md-source')"
+                v-model="editForm.md_source"
+                class="ds-select"
+                :disabled="editLocked"
+                data-test="edit-md-source-select"
               >
-                {{ editMdSourceOptionText(option) }}
-              </option>
-            </select>
+                <option
+                  v-for="option in editMdSourceOptions"
+                  :key="option.name"
+                  :value="option.name"
+                >
+                  {{ editMdSourceOptionText(option) }}
+                </option>
+              </select>
+              <Icon name="chevron_down_large" :size="16" class="ds-select__icon" />
+            </div>
             <p
               v-if="editMdSourceWarning"
               class="strategy-form__hint strategy-form__hint--warning"
