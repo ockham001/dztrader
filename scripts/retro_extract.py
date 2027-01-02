@@ -17,18 +17,22 @@ DSH 会话日志：`~/.dsh/sessions/--<cwd 转义>--/<session>/session.v4.jsonl.
                   第一条命中（附命中行前 160 字），最多 40 条，避免 digest 爆掉。
                   该小节与 `## failures` 分开，不改变原有小节与格式；`isError == true`
                   的结果不进本小节（已在 failures 里，避免同一事件记两次）。
-  只读命令豁免（#316 AC6 / #424 AC5）`sed -n` / `cat` / `grep` / `git grep` / `gh issue view` /
-                  `git show` / `contract_slice.py` / 只读 `check_ledger.py` 查询的输出是被引用的**内容**（契约 payload
-                  表、前端 TS 源码、preflight 脚本里的 `rc!=0` 注释），这些命令的行首
-                  `error:` **与 `rc=[1-9]` 都不计**；读源码/文档时 `FAILED` / `FAIL:` 也不计，
-                  读日志/CI artifact 时仍照常计入（管道吞掉退出码时还要靠它们补捞实红）。
+  只读命令豁免（#316 AC6 / #424 AC5）`sed -n` / `cat` / `grep` / `git grep` / `git show` /
+                  `git diff` / `git rev-parse` 等只读 git 查询 / `gh issue view` /
+                  `contract_slice.py` / 只读 `check_ledger.py` / `flaky_lookup.py` 查询的
+                  输出是被引用的**内容**（契约 payload 表、前端 TS 源码、preflight 脚本里的
+                  `rc!=0` 注释），这些命令的行首 `error:` **与 `rc=[1-9]` 都不计**；
+                  读源码/文档时 `FAILED` / `FAIL:` 也不计，读日志/CI artifact 时仍照常计入
+                  （管道吞掉退出码时还要靠它们补捞实红）。
                   判定用命令文本，复合命令要求每一段都是只读/无害片段；常见无害复合形态
                   （#1284）同样豁免：`for …; do …; done` / `if …; then …; fi` 的控制词
                   （循环/分支体按普通段逐段判定，体里出现门禁/写命令仍整体非只读）、
                   `[` / `test` / `read` 内置命令、`||` / `&&` 每段只读、`*.py --help`
                   （拒绝 `python3 -c` 与 `gate.sh` 等 shell 门禁脚本的 `--help`）、仅
                   `mkdir -p .cache` 的脚手架，以及 `git status` / `git log` /
-                  `git branch --show-current` 这类只读状态查询。
+                  `git branch --show-current` 这类只读状态查询（#1409 扩展只读 git 子命令
+                  `diff` / `rev-parse` / `ls-files` / `ls-remote` / `merge-base` /
+                  `for-each-ref` 与只读脚本 `flaky_lookup.py`）。
   类型声明豁免（#316 AC6，与命令类型无关）`error: string | null`、`error: ok ? null : ...`
                   这类「声明形状」来自契约/源码内容，同样不计入；只认有限形状，
                   `error: boom` / `error: disk full` 仍是失败。
@@ -219,27 +223,40 @@ EXPECTED_RED_SELFTEST = "selftest"
 EXPECTED_RED_REVERSE = "expect-red"
 
 # 只读命令豁免（#316 AC6 / #424 AC5）：`sed -n` / `cat` / `grep` / `git grep` / `gh issue view` /
-# `git show` / `contract_slice.py` / 只读 `check_ledger.py` 查询的输出是**被引用的内容**（契约
-# payload 表、前端 TS 源码、preflight 脚本里写着 `rc!=0` 的注释行），其中的行首 `error:` 与
-# `rc=[1-9]` 都不是本次调用的失败；读源码/文档时 `FAILED` / `FAIL:` 也不计，读日志/CI artifact
-# 时仍照常计入（管道会吞掉退出码，实红还要靠它们补捞）。判定用命令文本：复合命令与管道要求
-# **每一段**都属于只读集合或无害工具（cd / echo / head / tail / wc / ls ...）。
+# `git show` / `contract_slice.py` / 只读 `check_ledger.py` / `flaky_lookup.py` 查询的输出是
+# **被引用的内容**（契约 payload 表、前端 TS 源码、preflight 脚本里写着 `rc!=0` 的注释行），
+# 其中的行首 `error:` 与 `rc=[1-9]` 都不是本次调用的失败；读源码/文档时 `FAILED` / `FAIL:` 也不计，
+# 读日志/CI artifact 时仍照常计入（管道会吞掉退出码，实红还要靠它们补捞）。判定用命令文本：
+# 复合命令与管道要求**每一段**都属于只读集合或无害工具（cd / echo / head / tail / wc / ls ...）。
 # #1284：无害只读复合命令同样豁免——`for …; do …; done` / `if …; then …; fi` 控制词（体段
 # 逐段判定，体里出现门禁/写命令仍整体非只读）、`[` / `test` / `read` 内置命令、`||` / `&&`
 # 每段只读、`*.py --help`（拒绝 `python3 -c` 与 `gate.sh` 等 shell 门禁脚本的 `--help`）、
 # 仅 `mkdir -p .cache` 的脚手架，以及 `git status` / `git log` / `git branch --show-current`
-# 这类只读状态查询。
+# 这类只读状态查询。#1409：`flaky_lookup.py` 纳入只读脚本，只读 git 子命令扩展
+# `diff` / `rev-parse` 与同类无写副作用查询（`ls-files` / `ls-remote` / `merge-base` /
+# `for-each-ref`）；`--output`、`fetch`、`worktree add/remove` 等写形态仍非只读。
 READ_ONLY_SEGMENT_HEADS = frozenset(
     {
         "cat", "grep", "rg", "head", "tail", "wc", "ls", "echo", "printf",
         "cd", "pwd", "sort", "uniq", "cut", "stat", "true", "read", "[", "test",
     }
 )
-READ_ONLY_GIT_SUBCOMMANDS = frozenset({"grep", "show", "status", "log"})
+READ_ONLY_GIT_SUBCOMMANDS = frozenset(
+    {
+        "grep", "show", "status", "log",
+        "diff", "rev-parse", "ls-files", "ls-remote", "merge-base", "for-each-ref",
+    }
+)
 READ_ONLY_GH_SUBCOMMANDS = frozenset({"issue", "run", "pr"})
 READ_ONLY_GH_ACTIONS = frozenset({"view", "list", "list-files", "download"})
 _CONTRACT_SLICE_SCRIPT = "contract_slice.py"
 _CHECK_LEDGER_SCRIPT = "check_ledger.py"
+# #1409：`flaky_lookup.py` 是 flaky 登记表的只读检索入口（#1402）：无命中 rc=1 与
+# `--full` 非法行 `error:` rc=2 都是预期输出，与 contract_slice.py / 只读 check_ledger.py 同口径。
+_FLAKY_LOOKUP_SCRIPT = "flaky_lookup.py"
+_READ_ONLY_SCRIPTS = frozenset(
+    {_CONTRACT_SLICE_SCRIPT, _CHECK_LEDGER_SCRIPT, _FLAKY_LOOKUP_SCRIPT}
+)
 # 控制结构关键字（#1284）：`for` 头部无害；`do` / `then` / `else` / `elif` / `if` 剥离后
 # 继续按普通段递归判定体命令；`done` / `fi` 只有不带其它参数（安全重定向已剥离）时豁免。
 _SHELL_PREFIX_KEYWORDS = frozenset({"do", "then", "else", "elif", "if"})
@@ -713,14 +730,15 @@ def _tokens_are_read_only(tokens: list[str]) -> bool:
         return any(arg in READ_ONLY_GH_SUBCOMMANDS for arg in args[:2]) and any(
             arg in READ_ONLY_GH_ACTIONS for arg in args
         )
-    # `contract_slice.py` / 只读 `check_ledger.py` 只有作为解释器脚本或直接执行时才算只读；
-    # 别让 `rm x contract_slice.py` 之类因为末位参数同名被误判。
+    # 只读查询脚本（`contract_slice.py` / 只读 `check_ledger.py` / `flaky_lookup.py`）
+    # 只有作为解释器脚本或直接执行时才算只读；别让 `rm x contract_slice.py` 之类因为末位
+    # 参数同名被误判（#1409）。
     script_name = Path(head).name
-    if script_name in (_CONTRACT_SLICE_SCRIPT, _CHECK_LEDGER_SCRIPT):
+    if script_name in _READ_ONLY_SCRIPTS:
         return True
     if head in ("python", "python3") and args:
         python_script = Path(args[0]).name
-        if python_script in (_CONTRACT_SLICE_SCRIPT, _CHECK_LEDGER_SCRIPT):
+        if python_script in _READ_ONLY_SCRIPTS:
             return True
         # `--help` 只豁免 `.py` 脚本；`python3 -c ...` 与 shell 门禁脚本不豁免（#1284）。
         return python_script.endswith(".py") and (
@@ -742,7 +760,8 @@ def _segment_is_read_only(segment: str) -> bool:
 
 def is_read_only_command(command: str) -> bool:
     """命令文本是否整体只读（#316 AC6）：`sed -n` / `cat` / `grep` / `git grep` /
-    `gh issue view` / `git show` / `contract_slice.py` / 只读 `check_ledger.py` 查询，
+    `gh issue view` / `git show` / `git diff` / `git rev-parse` 等只读 git 查询 /
+    `contract_slice.py` / 只读 `check_ledger.py` / `flaky_lookup.py` 查询，
     以及 cd / echo / head / tail 这类不产生「调用失败」的管道与复合命令片段。管道与
     `&&` / `||` / `;` 复合命令要求**每一段**都只读；控制结构（`for`/`do`/`done`、
     `if`/`then`/`fi`）的体段逐段判定；任何一段是门禁 / 构建 / 写文件就整体不算只读

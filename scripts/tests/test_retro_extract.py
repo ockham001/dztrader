@@ -368,6 +368,133 @@ echo "--- handoff 1280 tail ---"; tail -40 .cache/handoff/2026-12-30-1280-close.
             with self.subTest(command=command):
                 self.assertFalse(retro_extract.is_read_only_command(command))
 
+    # #1409：`flaky_lookup.py` 是只读检索入口（#1402），无命中 rc=1 与 `--full` 非法行
+    # `error:` rc=2 都是预期输出——与 `contract_slice.py` / 只读 `check_ledger.py` 同口径。
+    def test_flaky_lookup_is_read_only_and_expected_nonzero_is_not_masked_failure(self) -> None:
+        for command in (
+            "python3 scripts/flaky_lookup.py '__definitely_not_a_real_test_name__'",
+            "./scripts/flaky_lookup.py '__definitely_not_a_real_test_name__'",
+            "python3 scripts/flaky_lookup.py --full 1",
+            "./scripts/flaky_lookup.py --full 1",
+            "python3 scripts/flaky_lookup.py PlatformFrameWriterTest",
+        ):
+            with self.subTest(command=command):
+                self.assertTrue(retro_extract.is_read_only_command(command))
+        self.assertIsNone(
+            retro_extract.masked_failure_line(
+                "rc=1\n",
+                "python3 scripts/flaky_lookup.py '__definitely_not_a_real_test_name__'",
+            )
+        )
+        self.assertIsNone(
+            retro_extract.masked_failure_line(
+                "error: line 1 is not a table data row\nrc=2\n",
+                "python3 scripts/flaky_lookup.py --full 1",
+            )
+        )
+        # #1406 Standards L2（6a467684）的真实复合命令：无命中 + `--full` 非法行同条。
+        composite = (
+            'echo "=== no-hit probe ==="; '
+            "python3 scripts/flaky_lookup.py '__definitely_not_a_real_test_name__'; "
+            'echo "rc=$?"; echo "=== --full bad line probe ==="; '
+            "python3 scripts/flaky_lookup.py --full 1; echo \"rc=$?\""
+        )
+        self.assertTrue(retro_extract.is_read_only_command(composite))
+        self.assertIsNone(
+            retro_extract.masked_failure_line(
+                "=== no-hit probe ===\nrc=1\n=== --full bad line probe ===\n"
+                "error: line 1 is not a table data row\nrc=2\n",
+                composite,
+            )
+        )
+
+    def test_flaky_lookup_whitelist_only_matches_the_executed_script(self) -> None:
+        # 同口径：`flaky_lookup.py` 只有直接执行或经 python/python3 解释器时只读；
+        # `rm x flaky_lookup.py` 之类末位同名参数不能被误判为只读。
+        for command in (
+            "rm x flaky_lookup.py",
+            "rm -f scripts/flaky_lookup.py",
+            "git add scripts/flaky_lookup.py",
+            "python3 -m flaky_lookup",
+            "python3 -c 'import flaky_lookup'",
+        ):
+            with self.subTest(command=command):
+                self.assertFalse(retro_extract.is_read_only_command(command))
+
+    # #1409：只读 git 子命令扩展（至少 diff / rev-parse，同类无写副作用一并收入）。
+    def test_git_read_only_query_subcommands_and_composites_are_read_only(self) -> None:
+        for command in (
+            "git diff",
+            "git diff --stat",
+            "git diff --name-only c6983dd1...e476b9c3",
+            "git diff -- docs/agents/retro-evidence.md",
+            "git rev-parse --short HEAD",
+            "git rev-parse origin/main main",
+            "git ls-files",
+            "git ls-remote --heads origin fix/issue-1409-retro-readonly-whitelist",
+            "git merge-base main HEAD",
+            "git for-each-ref --format='%(refname)' refs/heads",
+        ):
+            with self.subTest(command=command):
+                self.assertTrue(retro_extract.is_read_only_command(command))
+        # 真实会话里的只读复合命令（#1406 Spec L2 cf98fb35 / #1406 L1 25dab24e / #1403 L1）。
+        composites = (
+            (
+                "git diff --name-only "
+                "c6983dd11769ef082e3a1292ca0dafe5ac2cccfd...e476b9c3a981a0a7a245fb559a4f5df9fd1c7f22; "
+                "echo '---git grep old example at HEAD---'; "
+                "git grep -n 'contract_slice.py docs/agents/flaky-tests.md' -- . ; echo \"rc=$?\"",
+                "---git grep old example at HEAD---\nrc=1\n",
+            ),
+            (
+                "cd /data/projects/dztrader/.agents/worktrees/docs/"
+                "issue-1406-retro-evidence-flaky-lookup && "
+                "git diff --stat && git diff -- docs/agents/retro-evidence.md; "
+                "echo '=== old-pattern checks ==='; "
+                "git grep -n 'contract_slice.py docs/agents/flaky-tests.md' -- "
+                "docs/agents/retro-evidence.md; echo \"rc=$?\"; "
+                "git grep -n '登记表' -- docs/agents/retro-evidence.md; "
+                'echo "=== new-pattern checks ==="; '
+                "python3 scripts/flaky_lookup.py --help >/dev/null; echo \"help_rc=$?\"",
+                "rc=1\n",
+            ),
+            (
+                "git rev-parse --short HEAD; git status --porcelain; "
+                "cat .cache/review/1403-*.done; "
+                "python3 scripts/check_ledger.py --issue 1403 --strict --closing; "
+                'echo "ledger rc=$?"',
+                "ledger rc=1\n",
+            ),
+        )
+        for command, output in composites:
+            with self.subTest(command=command.splitlines()[0]):
+                self.assertTrue(retro_extract.is_read_only_command(command))
+                self.assertIsNone(retro_extract.masked_failure_line(output, command))
+
+    def test_git_write_forms_remain_not_read_only(self) -> None:
+        for command in (
+            "git diff --output=.cache/diff.txt",
+            "git diff --output .cache/diff.txt",
+            "git log --output=.cache/log.txt",
+            "git show --output=.cache/show.txt HEAD",
+            "git fetch",
+            "git fetch origin main",
+            "git worktree add /tmp/wt -b x",
+            "git worktree remove /tmp/wt",
+            "git push origin main",
+            "git pull",
+            "git commit -m x",
+            "git tag v1",
+            "git apply x.patch",
+            "git rm x",
+            "git mv a b",
+            "git clean -fd",
+            "git diff; git fetch",
+            "git rev-parse HEAD && git worktree add /tmp/wt -b x",
+        ):
+            with self.subTest(command=command):
+                self.assertFalse(retro_extract.is_read_only_command(command))
+
     def test_control_structure_bodies_are_checked_segmentwise(self) -> None:
         for command in (
             'for f in .cache/gate/last-status-*; do [ -f "$f" ] && cat "$f"; done 2>/dev/null',
