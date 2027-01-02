@@ -22,6 +22,15 @@ const brokerA: BrokerEntry = {
   frontends: [{ address: 'tcp://1.2.3.4:10211', label: '电信', enabled: true }],
 }
 
+const brokerB: BrokerEntry = {
+  name: 'B券商',
+  broker_id: '0002',
+  account_id: 'u2',
+  password: '****',
+  product_info: '',
+  frontends: [{ address: 'tcp://5.6.7.8:10211', label: '联通', enabled: true }],
+}
+
 function sourceWith(brokers: BrokerEntry[], current: string | null) {
   return makeSource({
     id: 1,
@@ -127,6 +136,67 @@ describe('BrokerCard', () => {
 
     expect((w.find('input[type="radio"]').element as HTMLInputElement).checked).toBe(false)
     expect(w.find('.broker-card__radio').classes()).not.toContain('ds-radio--pending')
+  })
+
+  // #1377 审查 finding：同组 radio 原生互斥会先取消原选中项。两张 BrokerCard 共享
+  // name=`current-broker-1` 时，点 B 不得先取消 A（等待/失败保持原选中），镜像确认后才切。
+  it('同组 radio 非乐观：点 B 不取消 A，等待/失败保持 A 选中，镜像确认 B 后才切换', async () => {
+    const store = useMarketSourcesStore()
+    const spy = vi.spyOn(store, 'selectBroker').mockResolvedValue()
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const hostA = document.createElement('div')
+    const hostB = document.createElement('div')
+    container.append(hostA, hostB)
+    const src = sourceWith([brokerA, brokerB], 'A券商')
+    const a = mount(BrokerCard, {
+      props: { source: src, broker: brokerA, expanded: false },
+      global: { stubs },
+      attachTo: hostA,
+    })
+    const b = mount(BrokerCard, {
+      props: { source: src, broker: brokerB, expanded: false },
+      global: { stubs },
+      attachTo: hostB,
+    })
+    try {
+      const aInput = () => a.find('input[type="radio"]')
+      const bInput = () => b.find('input[type="radio"]')
+      expect((aInput().element as HTMLInputElement).checked).toBe(true)
+
+      await bInput().trigger('click')
+      expect(spy).toHaveBeenCalledWith(1, 'B券商')
+      expect((aInput().element as HTMLInputElement).checked).toBe(true)
+      expect((bInput().element as HTMLInputElement).checked).toBe(false)
+
+      // 等待期：B 显示 pending，组内仍是 A 选中
+      const pendingSource = { ...src, brokerSelectPending: true }
+      await a.setProps({ source: pendingSource })
+      await b.setProps({ source: pendingSource })
+      await b.vm.$nextTick()
+      expect(b.find('.broker-card__radio').classes()).toContain('ds-radio--pending')
+      expect((aInput().element as HTMLInputElement).checked).toBe(true)
+      expect((bInput().element as HTMLInputElement).checked).toBe(false)
+
+      // 失败/超时：pending 清除、镜像仍选 A → A 保持选中
+      await a.setProps({ source: src })
+      await b.setProps({ source: src })
+      await b.vm.$nextTick()
+      expect((aInput().element as HTMLInputElement).checked).toBe(true)
+      expect((bInput().element as HTMLInputElement).checked).toBe(false)
+
+      // 服务端确认：镜像 selectedBrokerId 变为 B → 才切换
+      const confirmed = { ...src, selectedBrokerId: 'B券商' }
+      await a.setProps({ source: confirmed })
+      await b.setProps({ source: confirmed })
+      await b.vm.$nextTick()
+      expect((aInput().element as HTMLInputElement).checked).toBe(false)
+      expect((bInput().element as HTMLInputElement).checked).toBe(true)
+    } finally {
+      a.unmount()
+      b.unmount()
+      container.remove()
+    }
   })
 
   it('删除经纪商二次确认后下发 removeBroker 并关闭 Modal', async () => {

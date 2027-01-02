@@ -1676,6 +1676,12 @@ onBeforeUnmount(() => {
   border-radius: var(--radius-8);
 }
 
+/* #1377：scoped 的 min-height: 0 会以更高特异性压过全局 coarse `.ds-check` 的 44px，
+   故在粗指针下显式恢复 44px 触屏命中区（桌面几何不变）。 */
+@media (pointer: coarse) {
+  .import-wizard__chip { min-height: 44px; }
+}
+
 .import-wizard__chip--selected {
   border-color: var(--border-brand);
   background: var(--bg-overlay-l1);

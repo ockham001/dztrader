@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useSyncToggle } from '@/composables/useSyncToggle'
 /**
  * SyncRadio — 同步单选框公共组件（非乐观等待语义与 SyncSwitch 同一口径）
  *
@@ -20,18 +21,46 @@ const props = defineProps<{
   name?: string
 }>()
 
+
 const emit = defineEmits<{
   'update:modelValue': [value: boolean]
   change: [value: boolean]
 }>()
 
-function onToggle(e: Event): void {
-  const target = e.target as HTMLInputElement
-  const next = target.checked
-  // 不让原生 radio 立即选中 — 等待父组件更新 v-model（服务端确认后才切）
+/**
+ * 同组 radio 的原生互斥会在点击时先把**原选中项**取消（浏览器默认动作），若只回滚被点的
+ * input，旧项会保持未选 → 等待期/失败后组内无选中。这里按 `data-sync-checked`（各
+ * SyncRadio 的权威 `modelValue`）把同 root 下同名组的 SyncRadio 全部恢复到确认态。
+ */
+function restoreGroup(target: HTMLInputElement): void {
+  if (!props.name) return
+  interface RadioGroupRoot {
+    querySelectorAll?: (selector: string) => { length: number; [index: number]: HTMLInputElement }
+  }
+  const root = target.getRootNode() as unknown as RadioGroupRoot | null
+  if (!root || typeof root.querySelectorAll !== 'function') return
+  const inputs = root.querySelectorAll('input[type="radio"][data-sync-radio]')
+  for (let i = 0; i < inputs.length; i++) {
+    const el = inputs[i]
+    if (el.name === props.name) el.checked = el.dataset.syncChecked === 'true'
+  }
+}
+
+const { onToggle } = useSyncToggle(props, (value) => emit('change', value), {
+  afterRollback: restoreGroup,
+})
+
+function onClick(e: MouseEvent): void {
+  // 阻止原生 radio 组互斥先把同组原选中项取消（非乐观：失败/超时保持原选中）。
+  e.preventDefault()
+  // 某些运行环境在 click 派发前已执行原生互斥（或被点的 checked 已置位）：显式回滚被点项
+  // 并按镜像恢复同组原选中项，随后才决定是否发请求。
+  const target = e.currentTarget as HTMLInputElement
   target.checked = props.modelValue
+  restoreGroup(target)
   if (props.pending || props.disabled) return
-  emit('change', next)
+  if (props.modelValue) return
+  emit('change', true)
 }
 </script>
 
@@ -42,10 +71,13 @@ function onToggle(e: Event): void {
   >
     <input
       type="radio"
+      data-sync-radio
+      :data-sync-checked="modelValue ? 'true' : 'false'"
       :name="name"
       :checked="modelValue"
       :disabled="disabled || pending"
       :aria-label="props.label"
+      @click="onClick"
       @change="onToggle"
     >
     <span class="ds-radio__dot"></span>

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useSyncToggle } from '@/composables/useSyncToggle'
 /**
  * SyncCheckbox — 同步复选框公共组件（非乐观等待语义与 SyncSwitch 同一口径）
  *
@@ -18,19 +19,13 @@ const props = defineProps<{
   label?: string
 }>()
 
+
 const emit = defineEmits<{
   'update:modelValue': [value: boolean]
   change: [value: boolean]
 }>()
 
-function onToggle(e: Event): void {
-  const target = e.target as HTMLInputElement
-  const next = target.checked
-  // 不让原生 checkbox 立即改变 — 等待父组件更新 v-model（服务端确认后才切）
-  target.checked = props.modelValue
-  if (props.pending || props.disabled) return
-  emit('change', next)
-}
+const { onToggle } = useSyncToggle(props, (value) => emit('change', value))
 </script>
 
 <template>

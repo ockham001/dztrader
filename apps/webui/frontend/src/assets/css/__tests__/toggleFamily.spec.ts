@@ -116,6 +116,7 @@ const isInsideHoverMedia = (rule: Rule): boolean =>
 const isInsideCoarseMedia = (rule: Rule): boolean => isInsideMedia(rule, /pointer\s*:\s*coarse/)
 const isInsideReducedMotion = (rule: Rule): boolean =>
   isInsideMedia(rule, /prefers-reduced-motion\s*:\s*reduce/)
+const isInsideFineMedia = (rule: Rule): boolean => isInsideMedia(rule, /pointer\s*:\s*fine/)
 
 function ruleLine(rule: Rule): number {
   return rule.source?.start?.line ?? 0
@@ -440,8 +441,10 @@ function hookStyleViolations(root: Root, hook: string): string[] {
 
 describe('#1377 本地 hook：只做几何/排版/布局，登记到 DESIGN', () => {
   const usedHooks = new Set<string>()
+  const usageTokenSets: string[][] = []
   for (const tpl of VUE_TEMPLATES) {
     for (const label of tpl.controlLabels) {
+      usageTokenSets.push(label.tokens)
       for (const token of label.tokens) {
         if (token.startsWith('ds-')) continue
         usedHooks.add(token)
@@ -451,6 +454,7 @@ describe('#1377 本地 hook：只做几何/排版/布局，登记到 DESIGN', ()
     // FrontendTable 的 front-table__check、BrokerCard 的 broker-card__radio 走这里）
     for (const el of tpl.elements) {
       if (!['SyncCheckbox', 'SyncRadio', 'SyncSwitch'].includes(el.tag)) continue
+      usageTokenSets.push(el.tokens)
       for (const token of el.tokens) {
         if (token.startsWith('ds-')) continue
         usedHooks.add(token)
@@ -489,6 +493,54 @@ describe('#1377 本地 hook：只做几何/排版/布局，登记到 DESIGN', ()
       }
     }
     expect(violations).toEqual([])
+  })
+
+  it('紧凑 hook 的 coarse 44px 命中区：scoped min-height:0 压过全局规则时，必须显式恢复或挂 ds-check--dense', () => {
+    // import-wizard__option 是两行内容的卡片（padding 8+8 + 两行文字 > 44px），按内容自然达标；
+    // 其余把 min-height 压到 0/auto 的 hook 必须二选一：scoped coarse 44px，或用 ds-check--dense
+    // 的 44×44 ::after 伪元素（36px 表格行高不变）。
+    const CARD_TALL_EXEMPT = ['import-wizard__option', 'import-wizard__option--disabled']
+    const compactTokens = new Set<string>()
+    for (const { root } of SOURCE_ROOTS) {
+      root.walkRules((rule) => {
+        const value = decl(rule, 'min-height')
+        if (value !== '0' && value !== 'auto') return
+        if (isInsideFineMedia(rule)) return
+        if (isInsideCoarseMedia(rule)) return
+        for (const sel of rule.selectors ?? []) {
+          for (const cls of classTokensInSelector(sel)) {
+            if (cls.startsWith('ds-')) continue
+            compactTokens.add(cls)
+          }
+        }
+      })
+    }
+    const coarse44 = new Set<string>()
+    for (const { root } of SOURCE_ROOTS) {
+      root.walkRules((rule) => {
+        if (!isInsideCoarseMedia(rule)) return
+        if (decl(rule, 'min-height') !== '44px') return
+        for (const sel of rule.selectors ?? []) {
+          for (const cls of classTokensInSelector(sel)) coarse44.add(cls)
+        }
+      })
+    }
+    const violations: string[] = []
+    for (const hook of compactTokens) {
+      if (!(SIMPLE_TOGGLE_HOOKS as readonly string[]).includes(hook) &&
+          !(COMPOSITE_TOGGLE_HOOKS as readonly string[]).includes(hook)) continue
+      if (CARD_TALL_EXEMPT.includes(hook)) continue
+      if (coarse44.has(hook)) continue
+      // ds-check--dense 伪元素覆盖：要求所有用到该 hook 的 label/组件调用点都带修饰类
+      const usages = usageTokenSets.filter((tokens) =>
+        tokens.includes(hook) || tokens.some((t) => t.startsWith(`${hook}--`) && hook === 'import-wizard__option'),
+      )
+      const allDense = usages.length > 0 && usages.every((tokens) => tokens.includes('ds-check--dense'))
+      if (!allDense) violations.push(`${hook}: min-height 压到 0/auto 但缺少 coarse 44px 命中区`)
+    }
+    expect(violations).toEqual([])
+    // 防空转：当前至少应有 8 个紧凑类通过两种方式达标（chip 走 scoped coarse）
+    expect(compactTokens.size, '没有扫到任何紧凑 hook 的 min-height 规则，扫描逻辑已失效').toBeGreaterThanOrEqual(8)
   })
 
   it('DESIGN.md 登记了全部 hook / composite 名，并带有控件族共享实现段', () => {
@@ -731,22 +783,30 @@ describe('#1377 非乐观等待态与 disabled：共享 CSS 语义', () => {
     expect(decl(slider, 'cursor')).toBe('not-allowed')
   })
 
-  it('reduced-motion：三种 pending 动画都有显式 none 降级', () => {
-    const noneSelectors = new Set<string>()
-    componentsRoot.walkAtRules('media', (at) => {
-      if (!/prefers-reduced-motion\s*:\s*reduce/.test(at.params)) return
-      at.walkRules((rule) => {
-        if (decl(rule, 'animation') === 'none') {
-          for (const s of rule.selectors ?? []) noneSelectors.add(s.trim())
-        }
-      })
-    })
-    for (const selector of [
+  it('reduced-motion：pending 动画降级必须压过同选择器的 spin 规则（同特异性靠后源序）', () => {
+    // 只断言「selector 出现在 reduced-motion 块里」抓不到级联失效：若 spin 规则用更高/不同
+    // 选择器（如 `:has(input:checked)` / `input:checked + …`），低特异性 none 仍会输。故逐个
+    // 断言：同选择器的 none 规则在源序上晚于同选择器的 spin 规则（等特异性 → 后者胜出）。
+    const spinSelectors = [
       '.ds-check--pending .ds-check__box::after',
+      '.ds-check--pending input:checked + .ds-check__box::after',
+      '.ds-check--pending input:indeterminate + .ds-check__box::after',
       '.ds-radio--pending .ds-radio__dot::after',
       '.ds-switch--pending .ds-switch__thumb',
-    ]) {
-      expect(noneSelectors.has(selector), `reduced-motion 缺少 ${selector} 的 animation: none`).toBe(true)
+      '.ds-switch--pending:has(input:checked) .ds-switch__thumb',
+    ]
+    for (const selector of spinSelectors) {
+      const spin = rulesWithSelector(componentsRoot, selector)
+        .filter((r) => !isInsideReducedMotion(r) && (decl(r, 'animation') ?? '').includes('spin'))
+        .pop()
+      expect(spin, `${selector} 缺少 spin 动画规则`).toBeDefined()
+      const none = rulesWithSelector(componentsRoot, selector)
+        .filter((r) => isInsideReducedMotion(r) && decl(r, 'animation') === 'none')
+        .pop()
+      expect(none, `reduced-motion 缺少同选择器 ${selector} 的 animation: none`).toBeDefined()
+      expect(ruleLine(none!), `${selector} 的 reduced-motion 规则必须晚于 spin 规则`).toBeGreaterThan(
+        ruleLine(spin!),
+      )
     }
   })
 
@@ -780,6 +840,7 @@ describe('#1377 基础几何保持：盒/点/开关/滑块尺寸不变', () => {
     const box = lastRule(componentsRoot, '.ds-check__box', 'width')
     expect(decl(box, 'width')).toBe('16px')
     expect(decl(box, 'height')).toBe('16px')
+    expect(decl(box, 'border-radius')).toBe('var(--radius-4)')
     const dot = lastRule(componentsRoot, '.ds-radio__dot', 'width')
     expect(decl(dot, 'width')).toBe('16px')
     expect(decl(dot, 'height')).toBe('16px')

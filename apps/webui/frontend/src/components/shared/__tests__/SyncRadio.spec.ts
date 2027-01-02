@@ -122,4 +122,68 @@ describe('SyncRadio', () => {
     expect((w2.find('input[type="radio"]').element as HTMLInputElement).checked).toBe(false)
     expect(w2.find('label').classes()).not.toContain('ds-radio--pending')
   })
+
+  // #1377 审查 finding：同组 radio 原生互斥会先取消原选中项；只回滚被点 input 会让等待期/
+  // 失败后组内无选中（A.checked 由 true→true 不触发 Vue 重设）。这里用真实挂在 document 上
+  // 的同 name 组验证：点击/程序化 change 两条路径都保持原选中，确认后才切换。
+  it('同组 radio：点未选中项不取消原选中（等待/失败保持原选中），服务端确认后才切换', async () => {
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const hostA = document.createElement('div')
+    const hostB = document.createElement('div')
+    container.append(hostA, hostB)
+    const a = mount(SyncRadio, {
+      props: { modelValue: true, name: 'grp', label: 'A' },
+      attachTo: hostA,
+    })
+    const b = mount(SyncRadio, {
+      props: { modelValue: false, name: 'grp', label: 'B' },
+      attachTo: hostB,
+    })
+    try {
+      const aInput = () => a.find('input[type="radio"]')
+      const bInput = () => b.find('input[type="radio"]')
+      expect((aInput().element as HTMLInputElement).checked).toBe(true)
+
+      // 路径 1：真实 click —— preventDefault 阻止原生互斥，B 不翻、A 仍选中
+      await bInput().trigger('click')
+      expect(b.emitted('change')).toEqual([[true]])
+      expect((aInput().element as HTMLInputElement).checked).toBe(true)
+      expect((bInput().element as HTMLInputElement).checked).toBe(false)
+
+      // 等待期：B 显示 pending，组内仍保持 A 选中
+      await b.setProps({ pending: true })
+      await b.vm.$nextTick()
+      expect(b.find('label').classes()).toContain('ds-radio--pending')
+      expect((aInput().element as HTMLInputElement).checked).toBe(true)
+      expect((bInput().element as HTMLInputElement).checked).toBe(false)
+
+      // 失败/超时：pending 清除、镜像未变 → 仍 A 选中
+      await b.setProps({ pending: false })
+      await b.vm.$nextTick()
+      expect((aInput().element as HTMLInputElement).checked).toBe(true)
+      expect((bInput().element as HTMLInputElement).checked).toBe(false)
+
+      // 服务端确认：镜像更新（A=false, B=true）才切换
+      await a.setProps({ modelValue: false })
+      await b.setProps({ modelValue: true })
+      await b.vm.$nextTick()
+      expect((aInput().element as HTMLInputElement).checked).toBe(false)
+      expect((bInput().element as HTMLInputElement).checked).toBe(true)
+
+      // 路径 2：程序化 change（setValue 模拟键盘 change 无 click）—— 组回滚同样恢复 A
+      await a.setProps({ modelValue: true })
+      await b.setProps({ modelValue: false })
+      await b.vm.$nextTick()
+      const before = b.emitted('change')!.length
+      await bInput().setValue(true)
+      expect(b.emitted('change')!.length).toBe(before + 1)
+      expect((aInput().element as HTMLInputElement).checked).toBe(true)
+      expect((bInput().element as HTMLInputElement).checked).toBe(false)
+    } finally {
+      a.unmount()
+      b.unmount()
+      container.remove()
+    }
+  })
 })

@@ -709,7 +709,10 @@ pre {
       .ds-switch, .ds-switch__thumb { transition: none; }
       .ds-radio--pending .ds-radio__dot::after,
       .ds-check--pending .ds-check__box::after,
-      .ds-switch--pending .ds-switch__thumb { animation: none; }
+      .ds-check--pending input:checked + .ds-check__box::after,
+      .ds-check--pending input:indeterminate + .ds-check__box::after,
+      .ds-switch--pending .ds-switch__thumb,
+      .ds-switch--pending:has(input:checked) .ds-switch__thumb { animation: none; }
     }
     .input-affix { color: var(--text-tertiary); font-family: var(--body-base-font-family); font-size: var(--body-base-font-size); line-height: var(--body-base-line-height); white-space: nowrap; }
     /* ===== Date Picker (custom calendar, matches Dropdown style) ===== */
