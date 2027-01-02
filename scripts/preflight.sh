@@ -30,7 +30,10 @@
 #       漂移检查（#952，scripts/check_td_schema_docs.py：真相源 libs/tdstore）/
 #       toast 白名单字面站点计数（#1329，scripts/check_toast_whitelist.py：复用契约
 #       `git grep -nE '/\*popup=\*/true' -- apps libs ':!*test*' ':!*spec*'` 口径 + 契约
-#       计数锚点）/ 前端五件套。
+#       计数锚点）/ 前端源码 import 必须声明 direct dependency（#1414，
+#       scripts/check_frontend_import_deps.py：只读扫描 apps/webui/frontend/src 的静态/动态
+#       import 与 require 说明符，按包名比对 frontend/package.json 四个 direct dependency
+#       字段，未声明报 file:line + 包名）/ 前端五件套。
 #       MSVC 侧失败（Windows 头顺序、C4101、公开 SDK 头里的弃用 CRT 调用等）
 #       Linux 编译器拦不到，由 scripts/check_msvc_hazards.py 做源码级 lint；
 #       conanfile.py 与内置 JSON 单头的版本漂移由 scripts/check_json_vendor_version.py 拦住。
@@ -374,6 +377,21 @@ check_toast_whitelist() {
     # 显式串联：`set -u -o pipefail` 没有 `-e`，自测失败会被后一条的 0 覆盖。
     "$PYTHON" "$ROOT/scripts/check_toast_whitelist.py" --selftest || return $?
     "$PYTHON" "$ROOT/scripts/check_toast_whitelist.py"
+}
+
+check_frontend_import_deps() {
+    # 前端 import direct dependency（#1414）：#1373 审查发现源码直接 import 了只经
+    # `codemirror` 传递提升的 `@codemirror/view` / `@lezer/highlight`，package.json 未声明，
+    # 而 vue-tsc / vite / npm ci 全绿——这类形状只能靠机械检查兜底。扫描
+    # apps/webui/frontend/src 的静态 import / 动态 import() / require()，按包名比对
+    # frontend/package.json 的 dependencies / devDependencies / optionalDependencies /
+    # peerDependencies；忽略相对路径、@/ 别名、node: 内建、/ 绝对资源。口径、输出格式与
+    # 退出码只在脚本头 docstring 维护，这里不重抄。
+    # 先跑自测（#1373 正/反形状、忽略项、scoped 子路径、动态 import、注释/模板不误报、
+    # .vue 仅 script 块、错误输入 exit 2 等），再扫真实树。
+    # 显式串联：`set -u -o pipefail` 没有 `-e`，自测失败会被后一条的 0 覆盖。
+    "$PYTHON" "$ROOT/scripts/check_frontend_import_deps.py" --selftest || return $?
+    "$PYTHON" "$ROOT/scripts/check_frontend_import_deps.py"
 }
 
 check_test_portability() {
@@ -799,6 +817,7 @@ run_step "docs links" check_docs_links
 run_step "GLOSSARY avoided terms" check_glossary_avoid_terms
 run_step "td schema docs drift (#952)" check_td_schema_docs
 run_step "toast whitelist literal sites (#1329)" check_toast_whitelist
+run_step "frontend import direct deps (#1414)" check_frontend_import_deps
 run_step "test portability + temp-dir isolation" check_test_portability
 run_step "shared test headers (#284)" check_shared_test_headers
 run_step "msvc hazard lint" check_msvc_hazards
