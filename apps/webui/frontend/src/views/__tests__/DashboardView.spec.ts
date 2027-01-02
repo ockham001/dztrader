@@ -4661,6 +4661,47 @@ describe('DashboardView', () => {
       return calls[calls.length - 1]!
     }
 
+    /**
+     * #1424：排序窗口大用例的共享夹具——全集 250 条：默认响应窗 = ids 51..250；
+     * time = (251 - id) * 10（id 250 最早 00:00:10，id 1 最晚 00:41:40）
+     * → 按 time 升序的服务端前 200 = ids 250..51，降序 = ids 1..200，三者与默认窗（51..250）都不同：
+     * ① 窗口内排序会错给出 200..1；② 取消排序若没回默认请求/默认序，行序会与降序混同。
+     * 返回请求快照数组（`calls[0]` = 挂载首页请求，之后每次点击追加快照）。
+     */
+    function sortWindowFixture(): Array<Record<string, unknown>> {
+      const allOrders = Array.from({ length: 250 }, (_, index) => {
+        const id = index + 1
+        return order({
+          order_id: id,
+          time: (251 - id) * 10,
+          seq: id,
+          // store 默认 sort_key 降序 = order_id 升序（默认窗 51..250 展示为 51..250）
+          sort_key: String(1000 - id).padStart(4, '0'),
+        })
+      })
+      const calls: Array<Record<string, unknown>> = []
+      vi.mocked(tdApi.getOrders).mockImplementation(async (query) => {
+        calls.push({ ...(query as Record<string, unknown>) })
+        if (query?.sort === 'time') {
+          const sorted = [...allOrders].sort((a, b) => a.time - b.time || a.order_id - b.order_id)
+          const items = query.dir === 'desc' ? sorted.slice(-200).reverse() : sorted.slice(0, 200)
+          return orderListResponse(items)
+        }
+        return orderListResponse(allOrders.slice(50))
+      })
+      return calls
+    }
+
+    /**
+     * #1424：经既有本机持久化接缝预置排序态（`ROW_SORT_STORAGE_KEY` 字面键），
+     * 让拆出的后半段从上一态起跑，避免整条三态循环挤在单个用例触发 5000ms 绝对超时。
+     */
+    function seedRowSort(key: string, dir: 'asc' | 'desc'): void {
+      localStorage.setItem(ROW_SORT_STORAGE_KEY, JSON.stringify({
+        'dashboard:orders': { key, dir },
+      }))
+    }
+
     /** 委托 WS 批量合并的手动调度器（10Hz 定时器换成可控回调；每个用例后复位默认） */
     let batchCallback: (() => void) | null = null
     beforeEach(() => {
@@ -4730,30 +4771,12 @@ describe('DashboardView', () => {
       w.unmount()
     })
 
-    it('开启排序按服务端排序窗口请求并展示前 200 条（不是窗口内排序）；三态循环；取消排序回默认请求与默认行序', async () => {
-      // 全集 250 条：默认响应窗 = ids 51..250；time = (251 - id) * 10（id 250 最早 00:00:10，id 1 最晚 00:41:40）
-      // → 按 time 升序的服务端前 200 = ids 250..51，降序 = ids 1..200，三者与默认窗（51..250）都不同：
-      // ① 窗口内排序会错给出 200..1；② 取消排序若没回默认请求/默认序，行序会与降序混同。
-      const allOrders = Array.from({ length: 250 }, (_, index) => {
-        const id = index + 1
-        return order({
-          order_id: id,
-          time: (251 - id) * 10,
-          seq: id,
-          // store 默认 sort_key 降序 = order_id 升序（默认窗 51..250 展示为 51..250）
-          sort_key: String(1000 - id).padStart(4, '0'),
-        })
-      })
-      const calls: Array<Record<string, unknown>> = []
-      vi.mocked(tdApi.getOrders).mockImplementation(async (query) => {
-        calls.push({ ...(query as Record<string, unknown>) })
-        if (query?.sort === 'time') {
-          const sorted = [...allOrders].sort((a, b) => a.time - b.time || a.order_id - b.order_id)
-          const items = query.dir === 'desc' ? sorted.slice(-200).reverse() : sorted.slice(0, 200)
-          return orderListResponse(items)
-        }
-        return orderListResponse(allOrders.slice(50))
-      })
+    // flake 稳定化（#1424）：原单用例在并行负载下会超过 vitest 默认 5000ms 绝对超时；按
+    // docs/agents/flaky-tests.md 规则 4 拆成三段（默认 → 升序 / 升序 → 降序 / 降序 → 取消），
+    // 后两段经既有持久化接缝预置上一态；三段合起来仍覆盖原用例逐条断言与三态循环。
+    // 反向验证与两次 gate frontend 的负载条件 / 实测耗时证据见 #1424。
+    it('开启排序按服务端排序窗口请求并展示前 200 条（不是窗口内排序）：默认窗 → 升序（#1424 拆分：三态循环第 1 段）', async () => {
+      const calls = sortWindowFixture()
       const w = await mountDashboard()
       // 未开启排序：默认请求不带 sort/dir；展示默认窗前 200（默认行序 51..250）
       expect(orderRowIds(w)).toHaveLength(200)
@@ -4767,10 +4790,34 @@ describe('DashboardView', () => {
       expect(orderRowIds(w)).toEqual(Array.from({ length: 200 }, (_, i) => 250 - i))
       expect(orderAriaSort(w, 'time')).toBe('ascending')
       expect(orderSortIndicator(w, 'time')).toBe('▲')
+      w.unmount()
+    })
+
+    it('三态循环：升序 → 降序按服务端排序窗口请求并展示前 200 条（#1424 拆分：三态循环第 2 段）', async () => {
+      seedRowSort('time', 'asc')
+      const calls = sortWindowFixture()
+      const w = await mountDashboard()
+      // 预置升序态：挂载首页请求即带 sort=time&dir=asc，展示升序服务端窗 / 指示器
+      expect(calls[0]).toMatchObject({ sort: 'time', dir: 'asc' })
+      expect(orderRowIds(w)).toEqual(Array.from({ length: 200 }, (_, i) => 250 - i))
+      expect(orderAriaSort(w, 'time')).toBe('ascending')
+      expect(orderSortIndicator(w, 'time')).toBe('▲')
 
       // 降序：请求 sort=time&dir=desc；展示服务端按时间降序的前 200（ids 1..200）
       await clickOrderSort(w, 'time')
       expect(lastCall(calls)).toMatchObject({ sort: 'time', dir: 'desc', limit: 200 })
+      expect(orderRowIds(w)).toEqual(Array.from({ length: 200 }, (_, i) => i + 1))
+      expect(orderAriaSort(w, 'time')).toBe('descending')
+      expect(orderSortIndicator(w, 'time')).toBe('▼')
+      w.unmount()
+    })
+
+    it('三态取消：降序 → 取消排序回默认请求与默认行序（#1424 拆分：三态循环第 3 段）', async () => {
+      seedRowSort('time', 'desc')
+      const calls = sortWindowFixture()
+      const w = await mountDashboard()
+      // 预置降序态：挂载首页请求即带 sort=time&dir=desc，展示降序前 200（ids 1..200）
+      expect(calls[0]).toMatchObject({ sort: 'time', dir: 'desc' })
       expect(orderRowIds(w)).toEqual(Array.from({ length: 200 }, (_, i) => i + 1))
       expect(orderAriaSort(w, 'time')).toBe('descending')
       expect(orderSortIndicator(w, 'time')).toBe('▼')
