@@ -156,18 +156,24 @@ python3 scripts/retro_extract.py --session "$BASE/session-<session-id>/session.v
 
 **数据判据（下次别把 span 当耗时）**：会话的 `span = max(time) − min(time)` 包含轮间空档与人工应答，**不等于审查/执行耗时**——107 个带时间盒子会话的实测里，span 相对首轮墙钟会高估 **2.4×**。判据是**首轮墙钟**（`turn 1` 的 `turn_wall`）或 `--decompose` 的四分类，不是日志首尾差。
 
-读契约按节切，不要再用 `sed -n` 按行号分页（改契约后行号即失效，`sysmon.md` 已 105 KB）；**同一规则覆盖所有 >200 行的 `docs/` 文档，以及体积大 / 长行多的文档**（`docs/agents/flaky-tests.md` 仅 95 行但约 73 KB 且无编号节，按标题 `规则` / `登记表` 切）：
+读契约按节切，不要再用 `sed -n` 按行号分页（改契约后行号即失效，`sysmon.md` 已 105 KB）；**同一规则覆盖所有 >200 行的 `docs/` 文档，以及体积大 / 长行多的文档**（`docs/agents/flaky-tests.md` 仅 95 行但约 73 KB 且无编号节；其中 70 KB 级长行**登记表**例外——按规则 3 用 `scripts/flaky_lookup.py` 紧凑检索，不按标题切 `登记表` 整表 dump）：
 
 ```bash
 python3 scripts/contract_slice.py sysmon §2.9              # 切一节（默认不含子节）
 python3 scripts/contract_slice.py sysmon §2.9 --children   # 含子节
 python3 scripts/contract_slice.py --list                   # 全部契约的编号标题（替代 grep '^##'）
-python3 scripts/contract_slice.py docs/agents/flaky-tests.md 规则    # docs 无编号节：按标题切
-python3 scripts/contract_slice.py docs/agents/flaky-tests.md 登记表
-python3 scripts/contract_slice.py docs/agents/flaky-tests.md --outline  # 先看标题
+python3 scripts/contract_slice.py <stem> 规则              # docs 无编号节：按标题名切（--outline 先看标题）
 ```
 
 未知契约/未知节号会 exit 1 并给候选（同父级下的兄弟节，而非全文件模糊匹配）；无编号小节按标题名切（全等 / 空白折叠 / 唯一前缀，`--outline` 列候选）；围栏代码块里的假标题不算节。
+
+`flaky-tests.md` 规则 3 已指向登记表的紧凑检索入口 `scripts/flaky_lookup.py`：按测试名 / 测试文件 / 关键字过滤，每命中行一条 ≤240 字符摘要（表行号 / 测试名 / 平台 / 处置摘要），命中后按摘要行首的 `L<行号>` 用 `--full <行号>` 取整行原文：
+
+```bash
+python3 scripts/flaky_lookup.py '<测试名|测试文件|关键字>'   # 多个模式为 AND；每命中行一条 ≤240 字符摘要（无命中 stdout 为空、exit 1）
+python3 scripts/flaky_lookup.py --full <行号>               # 取整行原文（不截断）
+python3 scripts/flaky_lookup.py --help                     # 用法 / 输出格式 / 退出码
+```
 
 找「今天有哪些主会话」时按 mtime 看 `session-*/` 并抽查首条 human 消息（Linux `find -printf`；路径含空格也安全）：
 
@@ -207,7 +213,7 @@ git grep -F '<字面串>' -- . | wc -l   # 总行数（0 也打印数字，适�
 ```
 
 - **「0 命中 / 全仓为空」必须附可复核命令 + 计数**：结论里贴命令与实际输出（如 `git grep -F '<字面串>' -- . | wc -l` → `0`）并写明查询范围（`-- .` 只含版本控制内文件）；不写裸「现为 0 命中」。`git grep` 无命中退出码为 1（不是命令失败）；「没看到输出」不等于 0（可能被截断、可能 spill 没读）。**工具输出被截断并给出 spill 路径时用 `read` 工具补读**——`/tmp/dsh-spill-*` 跨调用仍在、`read` 可读，bash 里 `ls` / `grep` 看不到不代表文件失效。
-- **重要输出先控制行数或落 `.cache/`**：大文档不整份 dump，按节 / 标题用 `contract_slice.py` 取（见 §4 的 `flaky-tests.md` 示例）；长列表用 `git grep -l` / `wc -l` 计数替代逐行输出；确需全文就 `... > .cache/<票号>-grep.txt` 再用 `read` 读。
+- **重要输出先控制行数或落 `.cache/`**：大文档不整份 dump，>200 行 / 长行文档按节 / 标题用 `contract_slice.py` 取；`flaky-tests.md` 登记表这类长行表按 `flaky-tests.md` 规则 3 的入口走 `scripts/flaky_lookup.py`（用法见 `--help`：每命中行 ≤240 字符摘要，`--full <行号>` 取整行原文）；长列表用 `git grep -l` / `wc -l` 计数替代逐行输出；确需全文就 `... > .cache/<票号>-grep.txt` 再用 `read` 读。
 
 ## 5. 其他取证源
 
