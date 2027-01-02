@@ -494,6 +494,21 @@ echo "--- handoff 1280 tail ---"; tail -40 .cache/handoff/2026-12-30-1280-close.
         ):
             with self.subTest(command=command):
                 self.assertFalse(retro_extract.is_read_only_command(command))
+        # 正控（Standards 审查 #1409 NON-BLOCKING）：写形态仍非只读，输出里的失败证据照常补捞，
+        # 不能因为白名单放宽被静默吞掉。
+        for command in (
+            "git diff --output=.cache/diff.txt",
+            "git fetch origin main",
+            "git worktree add /tmp/wt -b x",
+            "rm x flaky_lookup.py",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(
+                    retro_extract.masked_failure_line("error: boom\n", command)[0], "error:"
+                )
+                self.assertEqual(
+                    retro_extract.masked_failure_line("rc=1\n", command)[0], "rc!=0"
+                )
 
     def test_control_structure_bodies_are_checked_segmentwise(self) -> None:
         for command in (
