@@ -4771,9 +4771,10 @@ describe('DashboardView', () => {
       w.unmount()
     })
 
-    // L81 flake 稳定化（#1424）：原单用例在并行负载下 ~2.7s→5.4s 撞 5000ms 上限；按
+    // flake 稳定化（#1424）：原单用例在并行负载下会超过 vitest 默认 5000ms 绝对超时；按
     // docs/agents/flaky-tests.md 规则 4 拆成三段（默认 → 升序 / 升序 → 降序 / 降序 → 取消），
     // 后两段经既有持久化接缝预置上一态；三段合起来仍覆盖原用例逐条断言与三态循环。
+    // 反向验证与两次 gate frontend 的负载条件 / 实测耗时证据见 #1424。
     it('开启排序按服务端排序窗口请求并展示前 200 条（不是窗口内排序）：默认窗 → 升序（#1424 拆分：三态循环第 1 段）', async () => {
       const calls = sortWindowFixture()
       const w = await mountDashboard()
