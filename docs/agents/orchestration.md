@@ -264,8 +264,10 @@ spec 母票不以 PR 落地，**不走 `closeout.sh`**；收口动作是「只�
    # 红过的 run 逐个取证（0 = 快照已输出，不代表结论），再确认登记行/票存在
    ./scripts/wait-ci.sh --evidence --run <run-id> --attempt 1
    ./scripts/wait-ci.sh --evidence --run <run-id> --attempt 2
-   git grep -n "<测试名>" docs/agents/flaky-tests.md || gh issue list --search "<测试名>"
+   python3 scripts/flaky_lookup.py "<测试名>" || gh issue list --search "<测试名>"
    ```
+
+   登记表是 70 KB 级长行表：检索只用 `python3 scripts/flaky_lookup.py "<测试名|测试文件|关键字>"`（每命中行 ≤240 字符摘要），命中后按摘要行号 `--full <行号>` 取整行；不要整表 dump / 宽 grep 整行。
 
    本波没有 `attempt 1 红` 的 run → 在报告里写「无」，不要跳过这条。
 
