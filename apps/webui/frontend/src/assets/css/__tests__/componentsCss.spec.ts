@@ -9,11 +9,11 @@ import { SORT_HEADER_EXTRA_WIDTH } from '@/composables/useTableRowSort'
 // 一起摘掉 —— CDP 实测 `input.focus()` 后 activeElement 退回 BODY、`getClientRects()` 为 0、
 // 整棵 AXTree 里没有 checkbox 角色节点。键盘与读屏用户完全无法操作开关与勾选框。
 //
-// 元素计数（按 class 词的 `<label>` 元素数，各文件逐一核对；不要凭 grep 行数——
-// 一行一个元素，但 `v-for` 会在运行时展开成多个）：
-//   `.ds-check` 18 个 label（logs 2 / marketSources 1 / sysmon 4 / trading 5 / views 6）
-//   `.ds-radio` 1 个 label（BrokerCard）
-//   `.ds-switch` 运行时 4 个：`<SyncSwitch>` 3 处调用 + LogViewerTab 手写 1
+// 元素计数（按 class 词的 `<label>` 元素数：`v-for` 会在运行时展开成多个，故只作下限）：
+//   `.ds-check` / `.ds-radio` 的 label 遍布各页面与共享组件（#1377 把原生复选框、手写开关
+//   统一迁入共享族，调用点会比这里的历史计数更多）；
+//   `.ds-switch` 模板只剩 `SyncSwitch.vue` 自身——所有开关调用点走组件（#1377 起
+//   LogViewerTab 的手写副本已接入 SyncSwitch；toggleFamily.spec.ts 守手写归零）。
 //
 // 本 spec 锁五件不变量：
 //   1. 三处 input 规则里不得再出现 `display: none`（以及 `visibility: hidden` 这类同样
@@ -347,9 +347,10 @@ describe('#379 焦点环的 DOM 前提：视觉块是 input 的紧邻下一兄�
         }
       }
     }
-    // 扫描计数：三处控件的 label 合计 21 个（.ds-check 18 + .ds-radio 1 + .ds-switch 2，
-    // 其中 .ds-switch 的 2 个是 SyncSwitch 组件自身与 LogViewerTab 的手写副本）。
-    // 数字变小时先确认是调用点被删了，而不是扫描逻辑写坏。
+    // 扫描计数下限：`.ds-check` / `.ds-radio` 调用点（#1377 后含表格选择列、工作区隐藏文件
+    // 开关等迁移项，数量只增）+ SyncSwitch.vue 自身的 `.ds-switch` label；实际数随调用点
+    // 变动，这里只钉「扫描确实扫到了 label」的下限。数字变小时先确认是调用点被删了，
+    // 而不是扫描逻辑写坏。
     expect(labels, '没有扫到任何控件 label，扫描逻辑已失效').toBeGreaterThanOrEqual(21)
     expect(violations).toEqual([])
   })

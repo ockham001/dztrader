@@ -91,25 +91,42 @@ describe('BrokerCard', () => {
     expect((w.find('input[type="radio"]').element as HTMLInputElement).disabled).toBe(true)
   })
 
-  it('非乐观强制回滚: 点击 radio 后 DOM 立即回到镜像值, 不发请求前不显示选中', async () => {
+  it('非乐观强制回滚: 点击 radio 后 DOM 立即回到镜像值, 不发请求前不显示选中（回滚由 SyncRadio 承担）', async () => {
     const store = useMarketSourcesStore()
     const spy = vi.spyOn(store, 'selectBroker').mockResolvedValue()
     const src = sourceWith([brokerA], null)  // 镜像未选中 A
     const w = mount(BrokerCard, { props: { source: src, broker: brokerA, expanded: false }, global: { stubs } })
-    // 点击 radio: 浏览器置 checked=true 派发 change; handler 手动回滚到镜像(null) → false
+    // 点击 radio: 浏览器置 checked=true 派发 change; 组件把 DOM 回滚到镜像(null) → false
     await w.find('input[type="radio"]').setValue(true)
     expect((w.find('input[type="radio"]').element as HTMLInputElement).checked).toBe(false)
     expect(spy).toHaveBeenCalledWith(1, 'A券商')
   })
 
-  it('切换中(brokerSelectPending): label 带 is-pending class 且 radio 禁用', () => {
+  it('切换中(brokerSelectPending): label 带 ds-radio--pending class（spinner 等待态）且 radio 禁用', () => {
     const src = sourceWith([brokerA], null)
     const w = mount(BrokerCard, {
       props: { source: { ...src, brokerSelectPending: true }, broker: brokerA, expanded: false },
       global: { stubs },
     })
-    expect(w.find('.broker-card__radio').classes()).toContain('is-pending')
+    const label = w.find('.broker-card__radio')
+    expect(label.classes()).toContain('ds-radio')
+    expect(label.classes()).toContain('ds-radio--pending')
+    expect(label.classes()).not.toContain('is-pending')
     expect((w.find('input[type="radio"]').element as HTMLInputElement).disabled).toBe(true)
+  })
+
+  it('失败/超时保持原选中：请求未确认镜像不变、DOM checked 回到镜像值、无 pending 残留', async () => {
+    // store 的 runOp 在内部捕获失败（界面只看到镜像未更新）；这里模拟「请求已结束但镜像不变」
+    const store = useMarketSourcesStore()
+    vi.spyOn(store, 'selectBroker').mockResolvedValue()
+    const src = sourceWith([brokerA], null)
+    const w = mount(BrokerCard, { props: { source: src, broker: brokerA, expanded: false }, global: { stubs } })
+
+    await w.find('input[type="radio"]').setValue(true)
+    await flushPromises()
+
+    expect((w.find('input[type="radio"]').element as HTMLInputElement).checked).toBe(false)
+    expect(w.find('.broker-card__radio').classes()).not.toContain('ds-radio--pending')
   })
 
   it('删除经纪商二次确认后下发 removeBroker 并关闭 Modal', async () => {

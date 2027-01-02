@@ -641,15 +641,18 @@ watch(filterAccountOptions, options => {
           <div class="td-funds__header" role="row">
             <!-- 行首选择列：固定 24px 工具列（不在 COLUMNS 里、不参与测宽 / 拖拽 / 列设置）；工具列不可排（无排序入口、无 aria-sort） -->
             <span class="td-fund__col td-fund__col--select" role="columnheader">
-              <input
-                type="checkbox"
-                :checked="allSelected"
-                :indeterminate.prop="someSelected"
-                :disabled="rows.length === 0"
-                aria-label="全选已加载的资金行"
-                data-test="td-funds-select-all"
-                @change="toggleSelectAll"
-              >
+              <label class="ds-check ds-check--dense td-fund__select">
+                <input
+                  type="checkbox"
+                  :checked="allSelected"
+                  :indeterminate.prop="someSelected"
+                  :disabled="rows.length === 0"
+                  aria-label="全选已加载的资金行"
+                  data-test="td-funds-select-all"
+                  @change="toggleSelectAll"
+                >
+                <span class="ds-check__box"></span>
+              </label>
             </span>
             <!-- 表头只渲染**当前生效可见**的列（#858：显隐由列状态对象裁决，不再用 @media
                  类）；列顺序来自 state.order，行内 flex order 与数据行同一份 cellStyle 派生 -->
@@ -690,13 +693,16 @@ watch(filterAccountOptions, options => {
                 role="row"
               >
                 <span class="td-fund__col td-fund__col--select" role="cell">
-                  <input
-                    type="checkbox"
-                    :checked="selectedKeys.has(row.account_id)"
-                    :aria-label="`选择资金行 ${accountLabel(row.account_id)}`"
-                    data-test="td-fund-select"
-                    @change="toggleRowSelection(row)"
-                  >
+                  <label class="ds-check ds-check--dense td-fund__select">
+                    <input
+                      type="checkbox"
+                      :checked="selectedKeys.has(row.account_id)"
+                      :aria-label="`选择资金行 ${accountLabel(row.account_id)}`"
+                      data-test="td-fund-select"
+                      @change="toggleRowSelection(row)"
+                    >
+                    <span class="ds-check__box"></span>
+                  </label>
                 </span>
                 <span
                   class="td-fund__col td-fund__col--date"
@@ -1020,6 +1026,7 @@ watch(filterAccountOptions, options => {
 /* 行首选择列（#740）：固定工具列，不在 COLUMNS 里、不参与测宽 / 拖拽 / 列设置；
    只放一个复选框，固定 24px 宽（表头与数据行同一类，保证列对齐） */
 .td-fund__col--select { flex: 0 0 24px; display: flex; align-items: center; }
+.td-fund__select { min-height: 0; }
 
 /* 账户名称单元格的 role=cell 容器（#1369）：TdAccountCell 根是原生 button，cell 语义需要
    独立容器；display: contents 让容器不生成盒子，行仍是同一套 flex 布局与宽度来源。 */

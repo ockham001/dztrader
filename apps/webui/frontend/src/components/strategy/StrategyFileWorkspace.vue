@@ -1105,13 +1105,14 @@ onBeforeUnmount(() => {
                 data-test="strategy-file-filter"
               />
             </div>
-            <label class="strategy-file-workspace__hidden-toggle">
+            <label class="ds-check strategy-file-workspace__hidden-toggle">
               <input
                 type="checkbox"
                 :checked="showHidden"
                 data-test="strategy-file-show-hidden"
                 @change="onShowHiddenChange"
               />
+              <span class="ds-check__box"></span>
               <span>显示隐藏文件</span>
             </label>
           </div>
@@ -1796,10 +1797,14 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: var(--spacer-6);
+  min-height: 0;
   color: var(--text-secondary);
   font-size: var(--body-xs-font-size);
   line-height: var(--body-xs-line-height);
-  cursor: pointer;
+}
+
+@media (pointer: coarse) {
+  .strategy-file-workspace__hidden-toggle { min-height: 44px; }
 }
 
 .strategy-file-workspace__placeholder {

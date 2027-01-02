@@ -439,8 +439,9 @@ pre {
 /* ═══ P5-T3 触摸规范（pointer: coarse = 触摸优先设备，Apple HIG/Material ≥44px）═══
    - 触摸设备（手机/平板）上交互目标（按钮/菜单项/输入框/页签）最小 44px；
      桌面 pointer: fine 不受影响（保持紧凑密度）。
-   - hover 规范：新增 :hover 样式应包在 @media (hover: hover) 内，防触摸设备
+    - hover 规范：新增 :hover 样式应包在 @media (hover: hover) 内，防触摸设备
      "粘滞 hover"（tap 后悬停态残留）；存量 hover 规则渐进迁移，不做一次性大改。
+    - 复选/单选/开关/滑块的命中区见文件末尾 #1377 块（源序：必须晚于各自基础规则）。
    ═══════════════════════════════════════════════════════════════════ */
 @media (pointer: coarse) {
   .ds-btn,
@@ -450,21 +451,6 @@ pre {
   .ds-tab { min-height: 44px; }
   .ds-menu__item,
   .ds-pagination__item { min-height: 44px; height: auto; }
-  .ds-check,
-  .ds-radio { min-height: 44px; }
-  /* #850：开关（标准 36×20 / sm 28×16）比清单里其它控件窄——直接 min-height: 44px
-     会把胶囊拉成竖长椭圆。这里用透明伪元素把命中区扩到 44×44，视觉尺寸不变
-     （伪元素是 label 的子节点，点击与触摸都走 label 的原生激活，打开/关闭与直接点
-     轨道等价）。 */
-  .ds-switch::after {
-    content: '';
-    position: absolute;
-    top: 50%;
-    left: 50%;
-    width: 44px;
-    height: 44px;
-    transform: translate(-50%, -50%);
-  }
 }
 
 /* ── Forms ─────────────────────────────────────────────────── */
@@ -621,6 +607,9 @@ pre {
     .ds-slider::-moz-range-track { height: 4px; background: var(--bg-overlay-l3); border-radius: var(--radius-full); }
     .ds-slider--progress::-moz-range-progress { height: 4px; background: var(--bg-brand); border-radius: var(--radius-full); }
     .ds-slider::-moz-range-thumb { width: 14px; height: 14px; border-radius: var(--radius-full); background: var(--bg-brand); border: 1px solid var(--border-neutral-l3); box-shadow: none; cursor: pointer; }
+    .ds-slider:disabled { opacity: .5; cursor: not-allowed; }
+    .ds-slider:disabled::-webkit-slider-thumb { cursor: not-allowed; }
+    .ds-slider:disabled::-moz-range-thumb { cursor: not-allowed; }
     /* position: relative 是 .ds-check/.ds-radio input 的定位容器（见下方「可访问性隐藏」）：
        否则 1×1 的绝对定位盒会挂到最近的 positioned 祖先上，可能撑出滚动条或布局偏移 */
     .ds-check, .ds-radio { position: relative; display: inline-flex; align-items: center; gap: var(--spacer-8); min-height: 40px; font-size: var(--body-base-font-size); color: var(--text-default); cursor: pointer; user-select: none; }
@@ -680,15 +669,10 @@ pre {
     .ds-check--all { min-height: 0; }
     .ds-radio__dot { width: 16px; height: 16px; border: 1px solid var(--border-neutral-l2); background: var(--bg-base-default); border-radius: var(--radius-full); display: inline-flex; align-items: center; justify-content: center; transition: border-color .12s, background .12s; }
     .ds-radio input:checked + .ds-radio__dot { border-color: var(--bg-brand); }
+    .ds-radio input:disabled + .ds-radio__dot { opacity: .5; cursor: not-allowed; }
     /* 内点始终存在, scale 控制显隐 → 选中时平滑过渡(伪元素无法 transition content, 用 transform) */
     .ds-radio__dot::after { content: ''; width: 10px; height: 10px; border-radius: var(--radius-full); background: var(--bg-brand); transform: scale(0); transition: transform .15s ease; }
     .ds-radio input:checked + .ds-radio__dot::after { transform: scale(1); }
-    /* pending: 圆点变 spinner(复用 ds-btn-spin) */
-    .ds-radio.is-pending .ds-radio__dot::after { width: 12px; height: 12px; background: transparent; border: 1.5px solid var(--bg-brand); border-top-color: transparent; animation: ds-btn-spin .6s linear infinite; }
-    @media (prefers-reduced-motion: reduce) {
-      .ds-radio__dot, .ds-radio__dot::after { transition: none; }
-      .ds-radio.is-pending .ds-radio__dot::after { animation: none; }
-    }
     .ds-switch { position: relative; display: inline-flex; width: 36px; height: 20px; background: var(--bg-overlay-l3); border: 1px solid var(--border-neutral-l1); border-radius: var(--radius-full); cursor: pointer; transition: background .15s, border-color .15s; }
     .ds-switch__track { position: relative; width: 100%; height: 100%; }
     .ds-switch__thumb { position: absolute; top: 50%; left: 1px; width: 16px; height: 16px; box-sizing: border-box; background: var(--special-white); border-radius: var(--radius-full); transform: translateY(-50%); transition: left .15s, background .15s; }
@@ -700,8 +684,33 @@ pre {
     .ds-switch--sm .ds-switch__thumb { width: 12px; height: 12px; }
     .ds-switch--sm:has(input:checked) .ds-switch__thumb { left: 13px; }
     .ds-switch--pending { pointer-events: none; }
-    .ds-switch--pending .ds-switch__thumb { background: transparent; border: 2px solid var(--bg-overlay-l3); border-top-color: var(--icon-secondary); border-radius: 50%; animation: ds-switch-spin .6s linear infinite; }
+    /* #1377：pending 时选中态 :has(:checked) 的特异性 (0,3,1) 高于单类选择器，必须并列覆盖，
+       否则确认态为「开」时滑块保留实心填充、转圈环不可见（waiting 被画成 changed）。 */
+    .ds-switch--pending .ds-switch__thumb,
+    .ds-switch--pending:has(input:checked) .ds-switch__thumb { background: transparent; border: 2px solid var(--bg-overlay-l3); border-top-color: var(--icon-secondary); border-radius: 50%; animation: ds-switch-spin .6s linear infinite; }
+    .ds-switch--disabled { cursor: not-allowed; opacity: .5; }
     @keyframes ds-switch-spin { from { transform: translateY(-50%) rotate(0deg); } to { transform: translateY(-50%) rotate(360deg); } }
+    /* #1377：复选/单选/开关统一的 pending 等待态（非乐观：保留最后确认的底色/勾选值，
+       仅把确认标记替换成 spinner；pointer-events:none 防重复触发）。 */
+    .ds-check--pending,
+    .ds-radio--pending { pointer-events: none; }
+    .ds-radio--pending .ds-radio__dot::after { width: 12px; height: 12px; background: transparent; border: 1.5px solid var(--bg-brand); border-top-color: transparent; animation: ds-btn-spin .6s linear infinite; }
+    .ds-check--pending .ds-check__box::after,
+    .ds-check--pending input:checked + .ds-check__box::after,
+    .ds-check--pending input:indeterminate + .ds-check__box::after { content: ''; width: 12px; height: 12px; box-sizing: border-box; background: transparent; border: 1.5px solid var(--bg-brand); border-top-color: transparent; border-radius: var(--radius-full); transform: none; animation: ds-btn-spin .6s linear infinite; }
+    .ds-check--pending input:checked + .ds-check__box::after,
+    .ds-check--pending input:indeterminate + .ds-check__box::after { border-color: var(--text-onbrand); border-top-color: transparent; }
+    /* pending 期间 input 也被 disabled（等待期不可触发）：等待态保持确认底色，不叠 disabled 的 0.5 透明 */
+    .ds-check--pending input:disabled + .ds-check__box,
+    .ds-radio--pending input:disabled + .ds-radio__dot { opacity: 1; cursor: progress; }
+    @media (prefers-reduced-motion: reduce) {
+      .ds-radio__dot, .ds-radio__dot::after,
+      .ds-check__box, .ds-check__box::after,
+      .ds-switch, .ds-switch__thumb { transition: none; }
+      .ds-radio--pending .ds-radio__dot::after,
+      .ds-check--pending .ds-check__box::after,
+      .ds-switch--pending .ds-switch__thumb { animation: none; }
+    }
     .input-affix { color: var(--text-tertiary); font-family: var(--body-base-font-family); font-size: var(--body-base-font-size); line-height: var(--body-base-line-height); white-space: nowrap; }
     /* ===== Date Picker (custom calendar, matches Dropdown style) ===== */
     .ds-datepicker { position: relative; display: inline-block; width: 100%; }
@@ -1116,4 +1125,33 @@ pre {
   .ds-sync-select__item,
   .ds-timepicker__item { min-height: 44px; }
   .ds-datepicker__nav { min-width: 44px; min-height: 44px; }
+}
+
+/* ═══ #1377 控件族（复选/单选/开关/滑块）coarse 44px 命中区 ═══
+   同样必须位于文件末尾：旧 P5-T3 块在 `.ds-check/.ds-radio` 基础规则（min-height: 40px）
+   之前，同特异性按源序被压成空转；这里移到基础规则之后才真正生效。
+   - `.ds-check--dense`：表头/行内 36px 密度表格的复选框不拉高行高，用透明 `::after` 扩张点击区；
+   - `.ds-switch::after`：胶囊（标准 36×20 / sm 28×16）不能被 min-height 拉变形，同法扩伪元素；
+   - `.ds-slider`：视觉轨道仍 4px（渐变绘制居中 4px 带），控件盒 44px 提供触摸命中区。 */
+@media (pointer: coarse) {
+  .ds-check,
+  .ds-radio { min-height: 44px; }
+  .ds-check--dense::after,
+  .ds-switch::after {
+    content: '';
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 44px;
+    height: 44px;
+    transform: translate(-50%, -50%);
+  }
+  .ds-slider {
+    height: 44px;
+    background-color: transparent;
+    background-image: linear-gradient(var(--bg-overlay-l3), var(--bg-overlay-l3));
+    background-repeat: no-repeat;
+    background-position: center;
+    background-size: 100% 4px;
+  }
 }

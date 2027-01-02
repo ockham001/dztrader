@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest'
-import { mount } from '@vue/test-utils'
+import { mount, flushPromises } from '@vue/test-utils'
+import { defineComponent, ref } from 'vue'
 import SyncSwitch from '../SyncSwitch.vue'
 
 describe('SyncSwitch', () => {
@@ -156,5 +157,82 @@ describe('SyncSwitch sm 尺寸变体（#850）', () => {
     expect(label.classes()).toContain('ds-switch--sm')
     expect(label.classes()).toContain('ds-switch--pending')
     expect((wrapper.find('input').element as HTMLInputElement).disabled).toBe(true)
+  })
+})
+
+// #1377：非乐观等待语义的完整闭环（点击不翻 → 等待态 spinner/禁用 → 服务端确认才翻 →
+// 失败/超时保持原状态）。组件本身只负责「不先翻 + 等待期不可触发」；闭环由父组件按
+// 既有 SyncSwitch 契约驱动，这里用真实父组件验证整条链路，同时锁定 pending 修饰类。
+describe('SyncSwitch 非乐观等待闭环（#1377）', () => {
+  function makeParent(opts: { result: 'confirm' | 'fail' | 'timeout' }) {
+    let resolveOp: (() => void) | undefined
+    const rejectOp: { fn?: () => void } = {}
+    const Parent = defineComponent({
+      components: { SyncSwitch },
+      setup() {
+        const model = ref(false)
+        const pending = ref(false)
+        const calls: boolean[] = []
+        async function onChange(next: boolean): Promise<void> {
+          pending.value = true
+          calls.push(next)
+          try {
+            await new Promise<void>((resolve, reject) => {
+              if (opts.result === 'confirm') resolveOp = resolve
+              else rejectOp.fn = () => reject(new Error(opts.result))
+            })
+            if (opts.result === 'confirm') model.value = next
+          } catch {
+            // fail/timeout：model 保持旧值
+          } finally {
+            pending.value = false
+          }
+        }
+        return { model, pending, calls, onChange }
+      },
+      template: '<SyncSwitch :model-value="model" :pending="pending" label="自动登录" @change="onChange" />',
+    })
+    return { Parent, resolve: () => resolveOp?.(), reject: () => rejectOp.fn?.() }
+  }
+
+  it('点击后先进入等待态、checked 保持旧值；服务端确认后才翻转', async () => {
+    const { Parent, resolve } = makeParent({ result: 'confirm' })
+    const wrapper = mount(Parent)
+    const input = () => wrapper.find('input[type="checkbox"]')
+    const label = () => wrapper.find('label')
+
+    await input().setValue(true)
+    await wrapper.vm.$nextTick()
+    expect(wrapper.vm.calls).toEqual([true])
+    expect(label().classes()).toContain('ds-switch--pending')
+    expect((input().element as HTMLInputElement).checked).toBe(false)
+    expect((input().element as HTMLInputElement).disabled).toBe(true)
+
+    resolve()
+    await flushPromises()
+    expect(wrapper.vm.model).toBe(true)
+    expect(label().classes()).not.toContain('ds-switch--pending')
+    expect((input().element as HTMLInputElement).checked).toBe(true)
+  })
+
+  it('失败/超时：等待态清除后保持原状态（不翻），等待期无重复点击', async () => {
+    const { Parent, reject } = makeParent({ result: 'fail' })
+    const wrapper = mount(Parent)
+    const input = () => wrapper.find('input[type="checkbox"]')
+    const label = () => wrapper.find('label')
+
+    await input().setValue(true)
+    await wrapper.vm.$nextTick()
+    expect(label().classes()).toContain('ds-switch--pending')
+    expect((input().element as HTMLInputElement).checked).toBe(false)
+    // pending 期间 input disabled → 不能再触发 change
+    await input().trigger('change')
+    expect(wrapper.vm.calls).toEqual([true])
+
+    reject()
+    await flushPromises()
+    expect(wrapper.vm.model).toBe(false)
+    expect(label().classes()).not.toContain('ds-switch--pending')
+    expect((input().element as HTMLInputElement).checked).toBe(false)
   })
 })

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, computed } from 'vue'
 import Modal from '@/components/shared/Modal.vue'
+import SyncRadio from '@/components/shared/SyncRadio.vue'
 import FrontendTable from './FrontendTable.vue'
 import { isStateIdle } from '@/composables/useProcessState'
 import { useFieldId } from '@/composables/useFieldId'
@@ -24,14 +25,12 @@ const fieldId = useFieldId()
 const store = useMarketSourcesStore()
 const src = computed(() => props.source)
 
-// ===== Broker radio change (非乐观强制回滚) =====
-// 原生 radio 点击时浏览器立即置 DOM checked; 在非乐观契约下需立即改回镜像值
-// (src.selectedBrokerId 由 WS md_rtn_config 镜像驱动, 仅 RTN 回推后才真正选中)。
-// 断网/失败时镜像不变 → 手动回滚的 false 不被 Vue 覆盖(vnode false→false 不写 DOM) → 保持原样。
-function onBrokerRadioChange(sourceId: number, brokerName: string, event: Event): void {
-  const input = event.target as HTMLInputElement
-  input.checked = src.value.selectedBrokerId === brokerName
-  void store.selectBroker(sourceId, brokerName)
+// ===== Broker radio change =====
+// 非乐观回滚由共享 SyncRadio 承担（点击未选中项先回滚 DOM checked 到镜像值）；
+// src.selectedBrokerId 由 WS md_rtn_config 镜像驱动，仅 RTN 回推后才真正选中，
+// 断网/失败时镜像不变 → 保持原选中。
+function onBrokerRadioChange(brokerName: string): void {
+  void store.selectBroker(src.value.id, brokerName)
 }
 
 // ===== Delete broker confirmation modal (F-C1: 二次确认) =====
@@ -85,23 +84,18 @@ function onBrokerFieldBlur(
     <!-- 头部含 radio 与「删除经纪商」按钮（交互元素不能互相嵌套），因此折叠开关只覆盖
          经纪商名这一段，用原生 <button> 做 disclosure；外层不再是点击区（#206）。 -->
     <div class="broker-card__header">
-      <!-- 当前选中 radio: 受控 checked + change 下发;
+      <!-- 当前选中 radio: 受控 checked + change 下发，非乐观回滚/等待态由 SyncRadio 承担；
            title 与 FrontendTable 启用 checkbox 同款状态保护提示 -->
-      <label
-        class="ds-radio broker-card__radio"
-        :class="{ 'is-pending': src.brokerSelectPending }"
+      <SyncRadio
+        class="broker-card__radio"
+        :name="`current-broker-${src.id}`"
+        :label="`设为当前选中：${broker.name}`"
         :title="!isStateIdle(src.process_state, src.loginState) ? '需在未登录状态下操作' : ''"
-      >
-        <input
-          type="radio"
-          :name="`current-broker-${src.id}`"
-          :checked="broker.name === src.selectedBrokerId"
-          :disabled="!isStateIdle(src.process_state, src.loginState) || src.brokerSelectPending"
-          :aria-label="`设为当前选中：${broker.name}`"
-          @change="onBrokerRadioChange(src.id, broker.name, $event)"
-        >
-        <span class="ds-radio__dot"></span>
-      </label>
+        :model-value="broker.name === src.selectedBrokerId"
+        :pending="src.brokerSelectPending"
+        :disabled="!isStateIdle(src.process_state, src.loginState)"
+        @change="onBrokerRadioChange(broker.name)"
+      />
       <button
         type="button"
         class="broker-card__disclosure"
@@ -245,10 +239,9 @@ function onBrokerFieldBlur(
 
 .broker-card__summary { font-size: var(--body-xs-font-size); color: var(--text-tertiary); }
 
-/* 当前选中 radio: 对齐头部行高, 避免撑高; disabled 态与 ds-check 一致(去掉 not-allowed 光标) */
+/* 当前选中 radio: 对齐头部行高, 避免撑高；disabled 降级由共享 .ds-radio 规则承担 */
 /* #346：min-height: auto 原为模板内联覆盖 .ds-check/.ds-radio 的默认 40px，归位到类 */
 .broker-card__radio { flex-shrink: 0; min-height: auto; }
-.broker-card__radio input:disabled + .ds-radio__dot { opacity: .5; }
 
 .broker-card__name {
   font-size: var(--body-base-font-size);
@@ -319,5 +312,10 @@ function onBrokerFieldBlur(
   margin-top: var(--spacer-8);
   color: var(--text-tertiary);
   font-size: var(--body-sm-font-size);
+}
+
+/* #1377：行内 radio 在触屏下补足 44px 命中区（基础几何不变） */
+@media (pointer: coarse) {
+  .broker-card__radio { min-height: 44px; }
 }
 </style>

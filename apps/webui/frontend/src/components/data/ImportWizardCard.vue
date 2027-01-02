@@ -1609,8 +1609,10 @@ onBeforeUnmount(() => {
   transition: border-color .12s, background .12s;
 }
 
-.import-wizard__option:hover {
-  border-color: var(--border-neutral-l2);
+@media (hover: hover) {
+  .import-wizard__option:hover {
+    border-color: var(--border-neutral-l2);
+  }
 }
 
 .import-wizard__option--selected {
@@ -1626,10 +1628,6 @@ onBeforeUnmount(() => {
 
 .import-wizard__option--disabled .import-wizard__option-title {
   color: var(--text-secondary);
-}
-
-.import-wizard__option--disabled .ds-check__box {
-  opacity: .5;
 }
 
 .import-wizard__option-body {

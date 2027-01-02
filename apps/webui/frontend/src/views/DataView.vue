@@ -1194,15 +1194,19 @@ onBeforeUnmount(() => {
                   <div class="data-view__row" data-test="data-row" :data-row-index="item.index">
                     <!-- 行选择（#700）：未加载的行（骨架）没有身份，不给复选框 -->
                     <span class="data-view__select-cell">
-                      <input
+                      <label
                         v-if="item.row !== null"
-                        type="checkbox"
-                        class="data-view__row-select"
-                        data-test="data-row-select"
-                        :checked="store.isRowSelected(item.row)"
-                        :aria-label="`选择第 ${item.index + 1} 行`"
-                        @change="handleRowSelect(item.row)"
+                        class="ds-check ds-check--dense data-view__row-select"
                       >
+                        <input
+                          type="checkbox"
+                          data-test="data-row-select"
+                          :checked="store.isRowSelected(item.row)"
+                          :aria-label="`选择第 ${item.index + 1} 行`"
+                          @change="handleRowSelect(item.row)"
+                        >
+                        <span class="ds-check__box"></span>
+                      </label>
                     </span>
                     <span
                       v-for="column in store.columns"
@@ -1595,10 +1599,8 @@ onBeforeUnmount(() => {
 }
 
 .data-view__row-select {
-  width: 14px;
-  height: 14px;
+  min-height: 0;
   margin: 0;
-  cursor: pointer;
 }
 
 /* 表头可点排序（#699）：高度仍由 .data-view__columns 的 32px 决定，不在此改。

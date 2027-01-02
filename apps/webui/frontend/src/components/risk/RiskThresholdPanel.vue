@@ -376,6 +376,7 @@ const alertWidths = useNativeTableColumnWidths<NativeTableColumn, RiskMetric>({
               :model-value="riskControlEnabled"
               :pending="switchingRiskControl"
               :disabled="!canWrite"
+              :title="!canWrite ? '仅管理员可修改风控开关' : ''"
               @change="toggleRiskControl"
             />
             <span class="risk-threshold__switch-text">

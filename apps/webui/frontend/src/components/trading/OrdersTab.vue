@@ -593,15 +593,18 @@ watch(filterAccountOptions, options => {
                  拖拽 / 列设置；表头与数据行用同一个类保持列对齐；工具列不可排（无排序入口、
                  无 aria-sort） -->
             <span class="td-order__col td-order__col--select" role="columnheader">
-              <input
-                type="checkbox"
-                :checked="allSelected"
-                :indeterminate.prop="someSelected"
-                :disabled="store.rows.length === 0"
-                aria-label="全选已加载的委托行"
-                data-test="td-orders-select-all"
-                @change="toggleSelectAll"
-              >
+              <label class="ds-check ds-check--dense td-order__select">
+                <input
+                  type="checkbox"
+                  :checked="allSelected"
+                  :indeterminate.prop="someSelected"
+                  :disabled="store.rows.length === 0"
+                  aria-label="全选已加载的委托行"
+                  data-test="td-orders-select-all"
+                  @change="toggleSelectAll"
+                >
+                <span class="ds-check__box"></span>
+              </label>
             </span>
             <!-- 表头只渲染**当前生效可见**的列（#854：显隐由列状态对象裁决，不再用 @media
                  类）；列顺序来自 state.order，行内 flex order 与数据行同一份 cellStyle 派生。
@@ -648,13 +651,16 @@ watch(filterAccountOptions, options => {
                 <!-- 历史视图行是**只读**的：本页不接 WS（ADR 0079 决策 4），撤单入口在仪表盘/风控页 -->
                 <div class="td-order" :data-order-id="item.order_id" role="row">
                   <span class="td-order__col td-order__col--select" role="cell">
-                    <input
-                      type="checkbox"
-                      :checked="selectedKeys.has(String(item.order_id))"
-                      :aria-label="`选择委托 ${item.order_id}`"
-                      data-test="td-order-select"
-                      @change="toggleRowSelection(item)"
-                    >
+                    <label class="ds-check ds-check--dense td-order__select">
+                      <input
+                        type="checkbox"
+                        :checked="selectedKeys.has(String(item.order_id))"
+                        :aria-label="`选择委托 ${item.order_id}`"
+                        data-test="td-order-select"
+                        @change="toggleRowSelection(item)"
+                      >
+                      <span class="ds-check__box"></span>
+                    </label>
                   </span>
                   <span class="td-order__col td-order__col--date" role="cell" :style="cellStyle('date')" :title="cellTitle(item, 'date')">{{ formatTdDate(item.date) }}</span>
                   <span class="td-order__col td-order__col--time" role="cell" :style="cellStyle('time')" :title="cellTitle(item, 'time')">{{ formatTdTime(item.time) }}</span>
@@ -956,6 +962,7 @@ watch(filterAccountOptions, options => {
 /* 行选择列（#740 / #1176）：固定 24px 的**工具列**——只放一个复选框，不在 COLUMNS 里、
    不参与测宽 / 拖拽 / 列设置（表头与数据行同一类，保证列对齐） */
 .td-order__col--select { flex: 0 0 24px; display: flex; align-items: center; }
+.td-order__select { min-height: 0; }
 
 /* 表头单元格：共享列宽手柄（ColumnResizeHandle，`.ds-col-resizer`）的定位锚点 */
 .td-order__col--head {

@@ -1854,10 +1854,20 @@ const cpuTrendAriaLabel = computed(() => {
                 :model-value="showAllNics"
                 :pending="hideVirtualPending"
                 :disabled="!canToggleNetwork"
+                :title="!canToggleNetwork ? '仅管理员可修改网卡显示' : ''"
                 label="显示全部网卡"
                 @change="onToggleShowAll"
               />
               <span class="monitor-view__net-toggle-label">显示全部网卡</span>
+              <span
+                class="monitor-view__net-toggle-state"
+                data-test="monitor-network-show-all-state"
+              >{{ showAllNics ? '已启用' : '未启用' }}</span>
+              <span
+                v-if="!canToggleNetwork"
+                class="monitor-view__net-toggle-reason"
+                data-test="monitor-network-show-all-reason"
+              >仅管理员可修改</span>
             </div>
           </div>
         </div>
@@ -2340,6 +2350,21 @@ const cpuTrendAriaLabel = computed(() => {
 
 .monitor-view__net-toggle-label {
   color: var(--text-secondary);
+  font-size: var(--body-xs-font-size);
+  line-height: var(--body-xs-line-height);
+  white-space: nowrap;
+}
+
+/* #1377：开关当前状态与禁用原因可见（纯图形开关 + 非乐观等待语义） */
+.monitor-view__net-toggle-state {
+  color: var(--text-secondary);
+  font-size: var(--body-xs-font-size);
+  line-height: var(--body-xs-line-height);
+  white-space: nowrap;
+}
+
+.monitor-view__net-toggle-reason {
+  color: var(--text-tertiary);
   font-size: var(--body-xs-font-size);
   line-height: var(--body-xs-line-height);
   white-space: nowrap;

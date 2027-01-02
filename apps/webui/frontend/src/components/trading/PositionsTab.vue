@@ -727,15 +727,18 @@ watch(filterAccountOptions, options => {
           <div class="td-positions__header" role="row">
             <!-- 行首选择列：固定 24px 工具列（不在 COLUMNS 里、不参与测宽 / 拖拽 / 列设置）；工具列不可排（无排序入口、无 aria-sort） -->
             <span class="td-position__col td-position__col--select" role="columnheader">
-              <input
-                type="checkbox"
-                :checked="allSelected"
-                :indeterminate.prop="someSelected"
-                :disabled="rows.length === 0"
-                aria-label="全选已加载的持仓行"
-                data-test="td-positions-select-all"
-                @change="toggleSelectAll"
-              >
+              <label class="ds-check ds-check--dense td-position__select">
+                <input
+                  type="checkbox"
+                  :checked="allSelected"
+                  :indeterminate.prop="someSelected"
+                  :disabled="rows.length === 0"
+                  aria-label="全选已加载的持仓行"
+                  data-test="td-positions-select-all"
+                  @change="toggleSelectAll"
+                >
+                <span class="ds-check__box"></span>
+              </label>
             </span>
             <!-- 表头单元格：排序按钮与共享列宽手柄是同级（手柄绝对定位在右边界；拖拽 / 键盘 / 双击重置由 ColumnResizeHandle 承担，点击排序由 SortableColumnHeader 承担）；aria-sort 由列头承载 -->
             <span
@@ -775,13 +778,16 @@ watch(filterAccountOptions, options => {
                 <!-- 历史视图行是只读的（ADR 0079 决策 4：不接 WS，无行内操作） -->
                 <div class="td-position" :data-position-key="positionKey(item)" role="row">
                   <span class="td-position__col td-position__col--select" role="cell">
-                    <input
-                      type="checkbox"
-                      :checked="selectedKeys.has(positionKey(item))"
-                      :aria-label="`选择持仓 ${positionKey(item)}`"
-                      data-test="td-position-select"
-                      @change="toggleRowSelection(item)"
-                    >
+                    <label class="ds-check ds-check--dense td-position__select">
+                      <input
+                        type="checkbox"
+                        :checked="selectedKeys.has(positionKey(item))"
+                        :aria-label="`选择持仓 ${positionKey(item)}`"
+                        data-test="td-position-select"
+                        @change="toggleRowSelection(item)"
+                      >
+                      <span class="ds-check__box"></span>
+                    </label>
                   </span>
                   <span class="td-position__col td-position__col--date" role="cell" :style="cellStyle('date')" :title="positionCellTitle(item, 'date')">{{ formatTdDate(item.date) }}</span>
                   <!-- 账户名称单元格根是原生 button（TdAccountCell）：用 display:contents 的 role=cell
@@ -1080,6 +1086,7 @@ watch(filterAccountOptions, options => {
 /* 行选择列（#740）：固定 24px 工具列——不在 COLUMNS 里、不参与测宽 / 拖拽 / 列设置，
    只放一个复选框（表头与数据行同一类，保证列对齐） */
 .td-position__col--select { flex: 0 0 24px; display: flex; align-items: center; }
+.td-position__select { min-height: 0; }
 
 /* 账户名称单元格的 role=cell 容器（#1369）：TdAccountCell 根是原生 button，cell 语义需要
    独立容器；display: contents 让容器不生成盒子，行仍是同一套 flex 布局与宽度来源。 */

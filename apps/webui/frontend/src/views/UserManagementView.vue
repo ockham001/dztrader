@@ -626,6 +626,7 @@ onUnmounted(() => {
             @change="(v: boolean) => store.toggleLoginLockout(v)"
           />
           <span class="um-switch-label">登录失败锁定</span>
+          <span class="um-switch-state" data-test="um-lockout-state">{{ store.securityConfig.login_lockout_enabled ? '已启用' : '未启用' }}</span>
           <span class="um-switch-hint">连续登录失败 {{ store.securityConfig.max_failed_attempts }} 次后锁定账号 {{ Math.floor(store.securityConfig.lockout_duration_sec / 60) }} 分钟</span>
           <div class="um-flex-fill"></div>
         </div>
@@ -1695,6 +1696,13 @@ onUnmounted(() => {
   font-size: var(--body-sm-font-size);
   font-weight: var(--font-weight-medium);
   color: var(--text-secondary);
+}
+
+/* #1377：开关当前状态可见文字（开关为纯图形控件） */
+.um-switch-state {
+  font-size: var(--body-sm-font-size);
+  color: var(--text-tertiary);
+  white-space: nowrap;
 }
 
 .um-switch-hint {
