@@ -346,7 +346,7 @@ private:
     /// 按当前生效 cleanup_interval_sec 重排清理定时器（SET 成功后立即生效于下一次触发）。
     void reschedule_strategy_cleanup();
 
-    /// 策略条目校验上下文（md_source 查询经 supervisor registry；configs_dir=系统配置目录）
+    /// 策略条目校验上下文（md_source 查询经 supervisor registry）
     [[nodiscard]] platform::StrategyEntryContext strategy_entry_context() const;
 
     // ===== 账户状态镜像 (契约 account-status: master 兜底职责) =====

@@ -1268,7 +1268,6 @@ void StrategyCtrl::create(const drogon::HttpRequestPtr& req,
     // 镜像预检（md_source 已注册 = process_config 存在、非策略条目、名称以 dzmd_ 开头）；
     // 业务规则唯一真相源 = platform::validate_strategy_register_entry。
     platform::StrategyEntryContext ctx;
-    ctx.configs_dir = dztrader::paths::configs();
     ctx.md_source_registered = [mirror = process_mirror_](const std::string& source) {
         if (!source.starts_with("dzmd_") || !mirror) {
             return false;

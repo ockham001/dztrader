@@ -238,11 +238,9 @@ inline std::optional<std::string> validate_strategy_path_field(
     return std::nullopt;
 }
 
-/// 注册策略条目的环境相关 predicate 与路径（master 用 registry、dzweb 用镜像预检）。
+/// 注册策略条目的环境相关 predicate（master 用 registry、dzweb 用镜像预检）。
 struct StrategyEntryContext {
     std::function<bool(const std::string&)> md_source_registered;
-    /// 保留字段；注册 / 更新已不做路径内容校验（ADR 0102）。
-    std::filesystem::path configs_dir;
 };
 
 /// 策略注册条目校验结果。

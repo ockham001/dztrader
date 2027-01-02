@@ -63,7 +63,6 @@ protected:
         context.md_source_registered = [md_registered](const std::string&) {
             return md_registered;
         };
-        context.configs_dir = base_ / "configs";
         return context;
     }
 

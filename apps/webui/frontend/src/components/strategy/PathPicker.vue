@@ -10,8 +10,8 @@
  * - 进目录 / 回上级（响应 parent）/ 面包屑回跳 / roots 切盘（Windows 盘符）；path 为 null 时
  *   显示「请选择磁盘」与盘符列表；
  * - 只 emit `select` / `close`，不调用任何提交 API（选中只回填，输入框仍可手改）；
- * - 触屏 44px 命中区：列表行 / 面包屑 / 盘符 chips 在 `@media (pointer: coarse)` 下 ≥44px，
- *   其余按钮走共享 `.ds-btn` 的 coarse 规则。
+ * - 触屏 44px 命中区：条目 / 面包屑 / 盘符 / 上级 / 取消 / 选择当前目录按钮均带 `.ds-btn`
+ *   （或 `--sm`），统一走共享 components.css 的 coarse 44px 规则（组件不再重复声明）。
  */
 import { computed, ref, watch } from 'vue'
 import Modal from '@/components/shared/Modal.vue'
@@ -500,11 +500,4 @@ function handleClose(): void {
   line-height: var(--body-sm-line-height);
 }
 
-@media (pointer: coarse) {
-  .path-picker__entry,
-  .path-picker__crumb,
-  .path-picker__root {
-    min-height: 44px;
-  }
-}
 </style>

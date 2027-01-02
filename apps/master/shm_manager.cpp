@@ -420,7 +420,6 @@ platform::StrategyEntryContext ShmManager::strategy_entry_context() const {
                     supervisor_ ? supervisor_->find_registry_entry(source) : nullptr;
                 return entry != nullptr && entry->category == Category::GatewayMd;
             },
-        .configs_dir = dztrader::paths::configs(),
     };
 }
 
