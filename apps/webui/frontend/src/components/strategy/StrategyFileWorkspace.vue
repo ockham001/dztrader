@@ -36,7 +36,6 @@ import {
   joinDirectoryPath,
   parentDirectory,
   type UploadBatchItem,
-  type UploadBatchOrigin,
   type UploadConflictRow,
 } from '@/components/strategy/strategyFileUpload'
 import {
@@ -119,15 +118,14 @@ const dragOverDirectory = ref<string | null>(null)
 const isDragOver = ref(false)
 interface UploadBatch {
   items: UploadBatchItem[]
-  origin: UploadBatchOrigin
+  /** 来源是否为上传对话框（决定成功结束后是否关闭对话框） */
+  dialog: boolean
   nextIndex: number
   succeeded: boolean
   failed: boolean
 }
 interface ConflictDialogState {
-  items: UploadBatchItem[]
   conflicts: UploadConflictRow[]
-  origin: UploadBatchOrigin
   batch: UploadBatch
 }
 const conflictDialog = ref<ConflictDialogState | null>(null)
@@ -268,9 +266,10 @@ const selectedDirectory = computed<string>(() => {
 })
 
 /** 拖入落点（拖到目录行 → 该目录；否则选中目录；无选中 → 根目录） */
-const dropTargetDirectory = computed<string>(() => (
-  dragOverDirectory.value !== null ? dragOverDirectory.value : selectedDirectory.value
-))
+function resolveDropTarget(directoryFromEvent: string | null): string {
+  return directoryFromEvent ?? selectedDirectory.value
+}
+const dropTargetDirectory = computed<string>(() => resolveDropTarget(dragOverDirectory.value))
 const dropTargetLabel = computed<string>(() => dropTargetDirectory.value || '根目录')
 
 const toolbarMenuItems = computed<MoreMenuItem[]>(() => [
@@ -819,17 +818,20 @@ function submitUpload(): void {
   }
   const item: UploadBatchItem = { file, path, confirm: false }
   if (existing) {
-    openConflictDialog([item], [{ path, entry: existing }], 'dialog')
+    openConflictDialog([item], [{ path, entry: existing }], true)
     return
   }
-  beginUploadBatch([item], 'dialog')
+  beginUploadBatch([item], true)
 }
 
-function beginUploadBatch(items: UploadBatchItem[], origin: UploadBatchOrigin): void {
+function makeUploadBatch(items: UploadBatchItem[], dialog: boolean): UploadBatch {
+  return { items, dialog, nextIndex: 0, succeeded: false, failed: false }
+}
+
+function beginUploadBatch(items: UploadBatchItem[], dialog: boolean): void {
   if (uploadSubmitting.value) return
   operationError.value = ''
-  const batch: UploadBatch = { items, origin, nextIndex: 0, succeeded: false, failed: false }
-  void continueUploadBatch(batch)
+  void continueUploadBatch(makeUploadBatch(items, dialog))
 }
 
 async function continueUploadBatch(batch: UploadBatch): Promise<void> {
@@ -855,9 +857,7 @@ async function continueUploadBatch(batch: UploadBatch): Promise<void> {
       if (!item.confirm && error instanceof ApiError && error.body?.code === 'file_exists') {
         uploadSubmitting.value = false
         conflictDialog.value = {
-          items: batch.items,
           conflicts: [{ path: item.path }],
-          origin: batch.origin,
           batch,
         }
         return
@@ -872,7 +872,7 @@ async function continueUploadBatch(batch: UploadBatch): Promise<void> {
 
 async function finishUploadBatch(batch: UploadBatch): Promise<void> {
   uploadSubmitting.value = false
-  if (batch.origin === 'dialog' && batch.succeeded && !batch.failed) closeUploadDialog()
+  if (batch.dialog && batch.succeeded && !batch.failed) closeUploadDialog()
   if (batch.succeeded) {
     await reloadTree()
     if (activePanel.value === 'audit') void auditPanelRef.value?.refresh()
@@ -882,10 +882,9 @@ async function finishUploadBatch(batch: UploadBatch): Promise<void> {
 function openConflictDialog(
   items: UploadBatchItem[],
   conflicts: UploadConflictRow[],
-  origin: UploadBatchOrigin,
+  dialog: boolean,
 ): void {
-  const batch: UploadBatch = { items, origin, nextIndex: 0, succeeded: false, failed: false }
-  conflictDialog.value = { items, conflicts, origin, batch }
+  conflictDialog.value = { conflicts, batch: makeUploadBatch(items, dialog) }
 }
 
 function protectedConflictRows(rows: UploadConflictRow[]): UploadConflictRow[] {
@@ -904,9 +903,14 @@ function confirmConflictReplace(): void {
   if (!dialog) return
   conflictDialog.value = null
   const batch = dialog.batch
-  const conflictPaths = new Set(dialog.conflicts.map(row => row.path))
-  for (const item of dialog.items) {
-    if (conflictPaths.has(item.path)) item.confirm = true
+  // 只对本地已知条目置 confirm=true：服务端 409 file_exists 产生的未知冲突条目保持
+  // confirm=false 重试，由服务端对受保护目标返回 confirmation_required 再走强确认，
+  // 避免竞态目标实为受保护（exe / 日志 / 已登记）时绕过强确认。
+  const knownConflictPaths = new Set(
+    dialog.conflicts.filter(row => row.entry !== undefined).map(row => row.path),
+  )
+  for (const item of batch.items) {
+    if (knownConflictPaths.has(item.path)) item.confirm = true
   }
   const protectedRows = protectedConflictRows(dialog.conflicts)
   if (protectedRows.length > 0) {
@@ -932,8 +936,11 @@ async function listDirectoryForUpload(dir: string): Promise<StrategyWorkspaceEnt
     const resp = await strategiesApi.files(props.strategyId, { path: dir, showHidden: true })
     if (resp.state === 'read_only' || resp.state === 'writable') workspaceState.value = resp.state
     return Array.isArray(resp.entries) ? resp.entries : []
-  } catch {
-    return entriesByDir.value[dir] ?? []
+  } catch (error) {
+    // fail-closed：仅当该目录已加载过才回落缓存；未加载目录无法判冲突，上抛让整批中止
+    const cached = entriesByDir.value[dir]
+    if (cached !== undefined) return cached
+    throw error
   }
 }
 
@@ -941,7 +948,6 @@ async function listDirectoryForUpload(dir: string): Promise<StrategyWorkspaceEnt
 async function handleIncomingFiles(
   files: File[],
   targetDirectory: string,
-  origin: UploadBatchOrigin,
 ): Promise<void> {
   if (files.length === 0 || uploadSubmitting.value) return
   if (visibleDialog.value !== null) return
@@ -952,30 +958,30 @@ async function handleIncomingFiles(
   }))
   operationError.value = ''
   uploadSubmitting.value = true
-  const conflicts: UploadConflictRow[] = []
+  let entries: StrategyWorkspaceEntry[]
   try {
-    const directories = [...new Set(items.map(item => parentDirectory(item.path)))]
-    for (const dir of directories) {
-      const entries = await listDirectoryForUpload(dir)
-      if (!alive) return
-      for (const item of items) {
-        if (parentDirectory(item.path) !== dir) continue
-        const entry = findUploadConflict(entries, item.path)
-        if (entry) conflicts.push({ path: item.path, entry })
-      }
-    }
+    entries = await listDirectoryForUpload(targetDirectory)
+    if (!alive) return
+  } catch (error) {
+    showOperationError(error, 'upload')
+    return
   } finally {
     uploadSubmitting.value = false
   }
+  const conflicts: UploadConflictRow[] = []
+  for (const item of items) {
+    const entry = findUploadConflict(entries, item.path)
+    if (entry) conflicts.push({ path: item.path, entry })
+  }
   if (conflicts.length === 0) {
-    beginUploadBatch(items, origin)
+    beginUploadBatch(items, false)
     return
   }
   if (workspaceState.value === 'read_only') {
     operationError.value = '只读状态不可覆盖已有文件'
     return
   }
-  openConflictDialog(items, conflicts, origin)
+  openConflictDialog(items, conflicts, false)
 }
 
 function clearDragState(): void {
@@ -1013,7 +1019,7 @@ function onWorkspaceDrop(event: DragEvent): void {
   const dataTransfer = event.dataTransfer
   const files = Array.from(dataTransfer?.files ?? [])
   const types = Array.from(dataTransfer?.types ?? [])
-  const targetDirectory = directoryPathFromTarget(event.target) ?? selectedDirectory.value
+  const targetDirectory = resolveDropTarget(directoryPathFromTarget(event.target))
   clearDragState()
   if (files.length === 0) {
     if (types.includes('Files')) event.preventDefault()
@@ -1021,7 +1027,7 @@ function onWorkspaceDrop(event: DragEvent): void {
   }
   event.preventDefault()
   if (visibleDialog.value !== null || uploadSubmitting.value) return
-  void handleIncomingFiles(files, targetDirectory, 'drop')
+  void handleIncomingFiles(files, targetDirectory)
 }
 
 function isEditableTarget(target: EventTarget | null): boolean {
@@ -1042,7 +1048,7 @@ function onWindowPaste(event: ClipboardEvent): void {
     return
   }
   event.preventDefault()
-  void handleIncomingFiles(files, selectedDirectory.value, 'paste')
+  void handleIncomingFiles(files, selectedDirectory.value)
 }
 
 // --- 行内「⋯」菜单（#1380；文件 = 重命名 / 下载 / 删除，目录 = 重命名 / 删除）---

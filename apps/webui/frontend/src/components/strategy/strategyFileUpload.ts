@@ -20,9 +20,6 @@ export interface UploadConflictRow {
   entry?: StrategyWorkspaceEntry
 }
 
-/** 批次来源：上传对话框 / 拖入 / 粘贴（决定结束时的对话框保留语义） */
-export type UploadBatchOrigin = 'dialog' | 'drop' | 'paste'
-
 /** 父目录（根目录为 ''） */
 export function parentDirectory(path: string): string {
   const slash = path.lastIndexOf('/')

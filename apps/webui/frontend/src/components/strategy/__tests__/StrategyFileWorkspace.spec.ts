@@ -3480,7 +3480,61 @@ describe('StrategyFileWorkspace · 拖入 / 粘贴上传与批量冲突（#1381�
     expect(strategiesApi.files).toHaveBeenCalledTimes(1)
   })
 
-  it('上传对话框新目标服务端 409 file_exists（竞态）：弹冲突对话框，[替换] 以 confirm=true 重试；取消保留上传对话框与输入', async () => {
+  it('拖入未加载目录且目录列表请求失败：fail-closed 中止整批（0 上传、无冲突框、可读错误），恢复后可继续上传（#1381）', async () => {
+    const w = mountWorkspace()
+    await settle()
+    const docsRow = () => w.find('[data-test="strategy-file-tree-dir"][data-entry-path="docs"]')
+    vi.mocked(strategiesApi.files).mockImplementation(async (_id, opts) => {
+      const path = opts?.path ?? ''
+      if (path === 'docs') throw new ApiError(403, { error: 'file forbidden', code: 'file_forbidden' })
+      if (path === '') return listResp('', rootEntries(opts?.showHidden === true))
+      return listResp(path, [], { state: 'read_only' })
+    })
+    const notes = new File(['blocked'], 'notes.md')
+    dragEventWithFiles('drop', [notes], docsRow().element)
+    await settle()
+    expect(strategiesApi.files).toHaveBeenCalledWith('stg_alpha', { path: 'docs', showHidden: true })
+    expect(strategiesApi.filesUpload).not.toHaveBeenCalled()
+    expect(conflictDialog(w).exists()).toBe(false)
+    const error = operationError(w)
+    expect(error.exists()).toBe(true)
+    expect(error.text()).toContain('无权访问该文件')
+    expect(error.text()).not.toContain('file_forbidden')
+
+    // uploadSubmitting 已复位：目录列表恢复后同一目录可继续拖入上传
+    installWorkspaceTreeMock('read_only')
+    dragEventWithFiles('drop', [notes], docsRow().element)
+    await settle()
+    expect(strategiesApi.filesUpload).toHaveBeenCalledWith('stg_alpha', 'docs/notes.md', notes, false)
+    expect(operationError(w).exists()).toBe(false)
+  })
+
+  it('已加载目录列表请求失败：回落已加载缓存并检出冲突（仍弹冲突框、0 上传）（#1381）', async () => {
+    installWorkspaceTreeMock('writable')
+    const w = mountWorkspace()
+    await settle()
+    const docsRow = () => w.find('[data-test="strategy-file-tree-dir"][data-entry-path="docs"]')
+    await docsRow().trigger('click')
+    await settle()
+    vi.mocked(strategiesApi.files).mockImplementation(async (_id, opts) => {
+      const path = opts?.path ?? ''
+      if (path === 'docs') throw new ApiError(403, { error: 'file forbidden', code: 'file_forbidden' })
+      if (path === '') return listResp('', rootEntries(opts?.showHidden === true), { state: 'writable' })
+      return listResp(path, [], { state: 'writable' })
+    })
+    const conflictFile = new File(['new guide'], 'guide.md')
+    dragEventWithFiles('drop', [conflictFile], docsRow().element)
+    await settle()
+    expect(strategiesApi.filesUpload).not.toHaveBeenCalled()
+    expect(conflictDialog(w).exists()).toBe(true)
+    expect(w.find('[data-test="strategy-file-conflict-item"]').attributes('data-conflict-path')).toBe('docs/guide.md')
+    await clickTest(w, 'strategy-file-conflict-cancel')
+    await settle()
+    expect(strategiesApi.filesUpload).not.toHaveBeenCalled()
+    expect(conflictDialog(w).exists()).toBe(false)
+  })
+
+  it('上传对话框新目标服务端 409 file_exists（竞态，非受保护）：冲突框 [替换] 保持 confirm=false 重试直接覆盖（序列 [false, false]）；取消保留上传对话框与输入', async () => {
     installWorkspaceTreeMock('writable')
     const w = mountWorkspace()
     await settle()
@@ -3488,21 +3542,28 @@ describe('StrategyFileWorkspace · 拖入 / 粘贴上传与批量冲突（#1381�
     await settle()
     const file = new File(['race'], 'race.txt')
     await chooseUploadFile(w, file)
-    vi.mocked(strategiesApi.filesUpload).mockRejectedValueOnce(
-      new ApiError(409, { error: 'file exists', code: 'file_exists' }),
-    )
+    vi.mocked(strategiesApi.filesUpload)
+      .mockRejectedValueOnce(new ApiError(409, { error: 'file exists', code: 'file_exists' }))
+      .mockResolvedValueOnce({ ok: true, replaced: true })
     await clickTest(w, 'strategy-file-upload-submit')
     await settle()
     expect(strategiesApi.filesUpload).toHaveBeenCalledTimes(1)
-    expect(strategiesApi.filesUpload).toHaveBeenLastCalledWith('stg_alpha', 'race.txt', file, false)
+    const raceCalls = vi.mocked(strategiesApi.filesUpload).mock.calls
+    expect(raceCalls[0][1]).toBe('race.txt')
+    expect(raceCalls[0][2]).toBe(file)
+    expect(raceCalls[0][3]).toBe(false)
     expect(conflictDialog(w).exists()).toBe(true)
     expect(w.find('[data-test="strategy-file-conflict-item"]').attributes('data-conflict-path')).toBe('race.txt')
+    expect(w.find('[data-test="strategy-file-conflict-item"]').text()).not.toContain('受保护')
     expect(confirmDialog(w).exists()).toBe(false)
-    vi.mocked(strategiesApi.filesUpload).mockResolvedValueOnce({ ok: true, replaced: true })
     await clickTest(w, 'strategy-file-conflict-replace')
     await settle()
-    expect(strategiesApi.filesUpload).toHaveBeenLastCalledWith('stg_alpha', 'race.txt', file, true)
     expect(strategiesApi.filesUpload).toHaveBeenCalledTimes(2)
+    expect(vi.mocked(strategiesApi.filesUpload).mock.calls.map(c => [c[1], c[3]])).toEqual([
+      ['race.txt', false],
+      ['race.txt', false],
+    ])
+    expect(confirmDialog(w).exists()).toBe(false)
     expect(conflictDialog(w).exists()).toBe(false)
     expect(w.find('[data-test="strategy-file-upload-dialog"]').exists()).toBe(false)
     expect(strategiesApi.files).toHaveBeenCalledTimes(2)
@@ -3524,9 +3585,56 @@ describe('StrategyFileWorkspace · 拖入 / 粘贴上传与批量冲突（#1381�
     expect(w.find('[data-test="strategy-file-upload-dialog"]').exists()).toBe(true)
     expect((w.find('[data-test="strategy-file-upload-target"]').element as HTMLInputElement).value).toBe('race2.txt')
     expect(strategiesApi.filesUpload).toHaveBeenCalledTimes(3)
+    const cancelCalls = vi.mocked(strategiesApi.filesUpload).mock.calls
+    expect(cancelCalls[2][1]).toBe('race2.txt')
+    expect(cancelCalls[2][2]).toBe(file2)
+    expect(cancelCalls[2][3]).toBe(false)
   })
 
-  it('批次内服务端 409 confirmation_required：强确认后继续剩余项；批次内 409 file_exists：冲突框只列该 path，[替换] 设 confirm=true 重试该项并继续', async () => {
+  it('上传对话框新目标服务端 409 file_exists（受保护竞态）：未知条目 [替换] 保持 confirm=false → 服务端 409 confirmation_required → 强确认 → confirm=true 重试（序列 [false, false, true]）', async () => {
+    installWorkspaceTreeMock('writable')
+    const w = mountWorkspace()
+    await settle()
+    await clickTest(w, 'strategy-file-action-upload')
+    await settle()
+    const file = new File(['protected'], 'protected.log')
+    await chooseUploadFile(w, file)
+    await w.find('[data-test="strategy-file-upload-target"]').setValue('docs/protected.log')
+    vi.mocked(strategiesApi.filesUpload)
+      .mockRejectedValueOnce(new ApiError(409, { error: 'file exists', code: 'file_exists' }))
+      .mockRejectedValueOnce(new ApiError(409, { error: 'confirmation required', code: 'confirmation_required' }))
+      .mockResolvedValueOnce({ ok: true, replaced: true })
+    await clickTest(w, 'strategy-file-upload-submit')
+    await settle()
+    expect(strategiesApi.filesUpload).toHaveBeenCalledTimes(1)
+    expect(conflictDialog(w).exists()).toBe(true)
+    expect(w.find('[data-test="strategy-file-conflict-item"]').attributes('data-conflict-path')).toBe('docs/protected.log')
+    expect(w.find('[data-test="strategy-file-conflict-item"]').text()).not.toContain('受保护')
+    expect(confirmDialog(w).exists()).toBe(false)
+    await clickTest(w, 'strategy-file-conflict-replace')
+    await settle()
+    expect(vi.mocked(strategiesApi.filesUpload).mock.calls.map(c => [c[1], c[3]])).toEqual([
+      ['docs/protected.log', false],
+      ['docs/protected.log', false],
+    ])
+    expect(conflictDialog(w).exists()).toBe(false)
+    expect(confirmDialog(w).exists()).toBe(true)
+    expect(w.find('[data-test="strategy-file-confirm-message"]').text()).toContain('受保护')
+    expect(strategiesApi.filesUpload).toHaveBeenCalledTimes(2)
+    await clickTest(w, 'strategy-file-confirm-ok')
+    await settle()
+    expect(vi.mocked(strategiesApi.filesUpload).mock.calls.map(c => [c[1], c[3]])).toEqual([
+      ['docs/protected.log', false],
+      ['docs/protected.log', false],
+      ['docs/protected.log', true],
+    ])
+    expect(confirmDialog(w).exists()).toBe(false)
+    expect(w.find('[data-test="strategy-file-upload-dialog"]').exists()).toBe(false)
+    expect(strategiesApi.files).toHaveBeenCalledTimes(2)
+    expect(operationError(w).exists()).toBe(false)
+  })
+
+  it('批次内服务端 409 confirmation_required：强确认后继续剩余项；批次内 409 file_exists：冲突框只列该 path，未知条目保持 confirm=false 重试并继续', async () => {
     installWorkspaceTreeMock('writable')
     const w = mountWorkspace()
     await settle()
@@ -3580,7 +3688,7 @@ describe('StrategyFileWorkspace · 拖入 / 粘贴上传与批量冲突（#1381�
     expect(vi.mocked(strategiesApi.filesUpload).mock.calls.map(c => [c[1], c[3]])).toEqual([
       ['third.txt', false],
       ['fourth.txt', false],
-      ['fourth.txt', true],
+      ['fourth.txt', false],
     ])
     expect(conflictDialog(w).exists()).toBe(false)
     expect(strategiesApi.files).toHaveBeenLastCalledWith('stg_alpha', { path: '', showHidden: false })
