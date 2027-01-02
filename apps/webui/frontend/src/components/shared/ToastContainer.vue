@@ -54,13 +54,13 @@ const ICON_MAP: Record<string, string> = {
         <span class="ds-toast__msg">{{ item.message }}</span>
         <button
           v-if="item.action"
-          class="ds-toast__action"
+          class="ds-btn ds-btn--sm ds-btn--ghost ds-toast__action"
           type="button"
           data-test="toast-action"
           @click="toast.runAction(item.id)"
         >{{ item.action.label }}</button>
         <button
-          class="ds-toast__close"
+          class="ds-btn ds-btn--sm ds-btn--icon ds-btn--ghost ds-toast__close"
           type="button"
           aria-label="关闭"
           @click="toast.dismiss(item.id)"
@@ -126,53 +126,29 @@ const ICON_MAP: Record<string, string> = {
   word-break: break-word;
 }
 
-/* 动作按钮（#854 撤销入口）：文字按钮、与正文同高，不抢关闭按钮的视觉层级 */
+/* 动作按钮（#854 撤销入口）：文字按钮、与正文同高，不抢关闭按钮的视觉层级。
+   #1375：颜色/悬停/禁用语义由共享 .ds-btn--sm + .ds-btn--ghost 提供，本地只留既有几何
+   （紧凑高度、4px 圆角、4px 横向内边距）与正文行高；触屏 44px 命中区由共享 .ds-btn coarse 规则给。 */
 .ds-toast__action {
   flex-shrink: 0;
+  height: auto;
   padding: 0 var(--spacer-4);
-  border: none;
+  border: 0;
   border-radius: var(--radius-4);
-  background: transparent;
-  color: var(--text-brand);
-  font-size: var(--body-sm-font-size);
-  font-family: inherit;
   line-height: var(--body-sm-line-height);
-  cursor: pointer;
-  transition: background 120ms ease, color 120ms ease;
 }
 
-.ds-toast__action:hover {
-  background: var(--bg-overlay-l2);
-}
-
-/* 触摸设备（pointer: coarse）≥44px：与 `.ds-btn` 的全局触摸规则同口径（父规范 #842 的
-   全局触控规则；动作按钮不是 .ds-btn，需要单独补） */
-@media (pointer: coarse) {
-  .ds-toast__action {
-    min-height: var(--spacer-40);
-  }
-}
-
-.ds-toast__close {
+/* 关闭图标按钮：20px 与正文首行对齐（20px 按钮对 18px 行高）；#1375 共享 .ds-btn--sm.ds-btn--icon
+   提供配色/悬停/触屏 44px 命中区。重复类名把本地几何提到 (0,3,0)：全局
+   `.ds-btn--icon.ds-btn--sm { width: 24px }` 是 (0,2,0)，而构建产物里 SFC 样式先于全局
+   CSS 注入，同特异性会被它反压回 24px（20px 桌面几何必须用更高特异性钉住）。 */
+.ds-toast__close.ds-toast__close {
   flex-shrink: 0;
   width: 20px;
   height: 20px;
-  /* 与图标同样贴齐首行（20px 按钮对 18px 行高） */
   margin-top: calc(-1 * var(--spacer-1));
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: transparent;
-  border: none;
-  cursor: pointer;
-  color: var(--icon-tertiary);
+  border: 0;
   border-radius: var(--radius-4);
-  transition: background 120ms ease, color 120ms ease;
-}
-
-.ds-toast__close:hover {
-  background: var(--bg-overlay-l2);
-  color: var(--icon-default);
 }
 
 /* Vue TransitionGroup：进场 200ms / 出场 150ms（出场快于入场，impeccable animate.md）

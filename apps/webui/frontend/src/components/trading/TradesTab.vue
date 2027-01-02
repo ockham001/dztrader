@@ -945,7 +945,17 @@ watch(filterAccountOptions, options => {
   box-shadow: var(--shadow-sm);
 }
 
-.td-trades__bubble:hover {
-  background: var(--bg-overlay-l1);
+/* #1375：hover 仅细指针设备生效，防触摸粘滞 */
+@media (hover: hover) {
+  .td-trades__bubble:hover {
+    background: var(--bg-overlay-l1);
+  }
+}
+
+/* #1375：触屏 44px 命中区（桌面几何不变） */
+@media (pointer: coarse) {
+  .td-trades__bubble {
+    min-height: var(--spacer-40);
+  }
 }
 </style>

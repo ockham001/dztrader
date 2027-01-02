@@ -2647,9 +2647,11 @@ const cpuTrendAriaLabel = computed(() => {
   cursor: pointer;
 }
 
-.monitor-view__value-btn:hover {
-  text-decoration: underline;
-  text-underline-offset: 2px;
+@media (hover: hover) {
+  .monitor-view__value-btn:hover {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
 }
 
 /* 频率主值：数字与单位分两段排版（主机面板同款：19px 数字 + 12px/secondary 单位） */

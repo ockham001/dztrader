@@ -801,10 +801,10 @@ onUnmounted(() => {
                   :style="userColumnWidths.columnWidthStyle(USER_ACTIONS_COLUMN)"
                 >
                   <div class="um-actions">
-                    <button class="ds-btn ds-btn--tertiary ds-btn--icon ds-btn--sm" type="button" title="编辑" @click="openEditUserModal(u)">
+                    <button class="ds-btn ds-btn--tertiary ds-btn--icon ds-btn--sm" type="button" title="编辑" aria-label="编辑" @click="openEditUserModal(u)">
                       <Icon name="edit" :size="14" />
                     </button>
-                    <button class="ds-btn ds-btn--tertiary ds-btn--icon ds-btn--sm" type="button" title="重置密码" v-if="u.status !== 'disabled'" @click="openResetPasswordModal(u)">
+                    <button class="ds-btn ds-btn--tertiary ds-btn--icon ds-btn--sm" type="button" title="重置密码" aria-label="重置密码" v-if="u.status !== 'disabled'" @click="openResetPasswordModal(u)">
                       <Icon name="lock-refresh" :size="14" />
                     </button>
                     <button
@@ -812,6 +812,7 @@ onUnmounted(() => {
                       class="ds-btn ds-btn--tertiary ds-btn--icon ds-btn--sm um-btn-unlock"
                       type="button"
                       title="解锁"
+                      aria-label="解锁"
                       :disabled="u.actionPending"
                       @click="store.updateUserStatus(u.id, 'unlocked')"
                     >
@@ -822,6 +823,7 @@ onUnmounted(() => {
                       class="ds-btn ds-btn--tertiary ds-btn--icon ds-btn--sm"
                       type="button"
                       title="启用"
+                      aria-label="启用"
                       :disabled="u.actionPending"
                       @click="store.updateUserStatus(u.id, 'enabled')"
                     >
@@ -832,6 +834,7 @@ onUnmounted(() => {
                       class="ds-btn ds-btn--tertiary ds-btn--icon ds-btn--sm"
                       type="button"
                       title="禁用"
+                      aria-label="禁用"
                       :disabled="u.actionPending"
                       @click="store.updateUserStatus(u.id, 'disabled')"
                     >

@@ -82,7 +82,7 @@ onBeforeUnmount(() => {
       >
         <div class="ds-dialog__head">
           <span :id="titleId" class="ds-dialog__title">{{ title }}</span>
-          <button type="button" class="ds-dialog__close" aria-label="关闭" @click="emit('close')">
+          <button type="button" class="ds-btn ds-btn--lg ds-btn--icon ds-btn--ghost ds-dialog__close" aria-label="关闭" @click="emit('close')">
             <Icon name="Close" :size="16" />
           </button>
         </div>

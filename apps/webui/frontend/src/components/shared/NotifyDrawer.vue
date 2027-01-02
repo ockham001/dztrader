@@ -129,7 +129,7 @@ watch(() => props.open, (open) => {
             <div v-if="notifyCanExpand(item)" class="notify-drawer__expand-row">
               <button
                 type="button"
-                class="notify-drawer__expand-btn"
+                class="ds-link-btn ds-link-btn--status notify-drawer__expand-btn"
                 :aria-expanded="isExpanded(item.id)"
                 data-test="notify-drawer-expand"
                 @click="toggleExpand(item.id)"
@@ -247,16 +247,8 @@ watch(() => props.open, (open) => {
 }
 
 .notify-drawer__expand-btn {
-  padding: 0;
-  border: none;
-  background: none;
-  color: var(--status-primary-default);
+  /* #1375：链接按钮的外观与悬停（下划线）由共享 .ds-link-btn--status 提供，本地只留 10px 字号。 */
   font-size: var(--font-size-10);
-  cursor: pointer;
-}
-
-.notify-drawer__expand-btn:hover {
-  text-decoration: underline;
 }
 
 .notify-drawer__recent-summary {

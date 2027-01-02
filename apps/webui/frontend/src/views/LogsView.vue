@@ -173,6 +173,7 @@ onUnmounted(() => {
               <button
                 class="ds-btn ds-btn--secondary ds-btn--icon log-browser__refresh-btn"
                 type="button"
+                aria-label="刷新文件列表"
                 :disabled="store.filesLoading"
                 @click="handleRefreshFiles"
                 title="刷新文件列表"

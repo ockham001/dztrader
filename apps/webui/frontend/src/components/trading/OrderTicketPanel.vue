@@ -804,9 +804,12 @@ function onFormKeydown(event: KeyboardEvent): void {
   color: var(--text-onaccent);
 }
 
-.order-ticket__submit--buy:hover:not([disabled]) {
-  background: color-mix(in srgb, var(--color-rise) 88%, var(--text-default));
-  border-color: color-mix(in srgb, var(--color-rise) 88%, var(--text-default));
+/* #1375：hover 仅细指针设备生效，防触摸粘滞 */
+@media (hover: hover) {
+  .order-ticket__submit--buy:hover:not([disabled]) {
+    background: color-mix(in srgb, var(--color-rise) 88%, var(--text-default));
+    border-color: color-mix(in srgb, var(--color-rise) 88%, var(--text-default));
+  }
 }
 
 .order-ticket__submit--sell {
@@ -815,9 +818,12 @@ function onFormKeydown(event: KeyboardEvent): void {
   color: var(--text-onaccent);
 }
 
-.order-ticket__submit--sell:hover:not([disabled]) {
-  background: color-mix(in srgb, var(--color-fall) 88%, var(--text-default));
-  border-color: color-mix(in srgb, var(--color-fall) 88%, var(--text-default));
+/* #1375：hover 仅细指针设备生效，防触摸粘滞 */
+@media (hover: hover) {
+  .order-ticket__submit--sell:hover:not([disabled]) {
+    background: color-mix(in srgb, var(--color-fall) 88%, var(--text-default));
+    border-color: color-mix(in srgb, var(--color-fall) 88%, var(--text-default));
+  }
 }
 
 .order-ticket__submit[disabled] {

@@ -1769,7 +1769,7 @@ onUnmounted(() => {
                     <span class="dashboard-pos-filter__title">账户筛选</span>
                     <button
                       v-if="!positionsStore.allAccountsSelected"
-                      class="dashboard-pos-filter__all"
+                      class="dashboard-pos-filter__all ds-link-btn ds-link-btn--strong"
                       type="button"
                       @click="selectAllPositionAccounts"
                     >全选</button>
@@ -2725,7 +2725,7 @@ onUnmounted(() => {
             </span>
             <button
               type="button"
-              class="dashboard-panel__link-btn"
+              class="dashboard-panel__link-btn ds-link-btn"
               title="全部标为已读"
               data-test="dashboard-notify-read-all"
               @click="notifyStore.markAllRead()"
@@ -2746,7 +2746,7 @@ onUnmounted(() => {
                 <div v-if="notifyCanExpand(msg)" class="dashboard-panel__msg-expand-row">
                   <button
                     type="button"
-                    class="dashboard-panel__msg-expand-btn"
+                    class="dashboard-panel__msg-expand-btn ds-link-btn ds-link-btn--status"
                     :aria-expanded="isNotifyExpanded(msg.id)"
                     data-test="dashboard-notify-expand"
                     @click="toggleNotifyExpand(msg.id)"
@@ -2807,16 +2807,7 @@ onUnmounted(() => {
 }
 
 .dashboard-panel__msg-expand-btn {
-  padding: 0;
-  border: none;
-  background: none;
-  color: var(--status-primary-default);
   font-size: var(--font-size-10);
-  cursor: pointer;
-}
-
-.dashboard-panel__msg-expand-btn:hover {
-  text-decoration: underline;
 }
 
 .dashboard-panel__msg-recent-summary {

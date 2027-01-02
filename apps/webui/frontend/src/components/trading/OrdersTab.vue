@@ -1001,8 +1001,11 @@ watch(filterAccountOptions, options => {
   box-shadow: var(--shadow-sm);
 }
 
-.td-orders__bubble:hover {
-  background: var(--bg-overlay-l1);
+/* #1375：hover 仅细指针设备生效，防触摸粘滞 */
+@media (hover: hover) {
+  .td-orders__bubble:hover {
+    background: var(--bg-overlay-l1);
+  }
 }
 
 /* 行焦点环内缩：本页行已**不可聚焦**（#737 起不提供行内撤单，行无 tabindex），本规则不再有
@@ -1011,5 +1014,12 @@ watch(filterAccountOptions, options => {
    而它不在 #737 写作用域内。两者随同一张后续票一起删（把清单项与本规则同时移除）。 */
 .td-order:focus-visible {
   outline-offset: -2px;
+}
+
+/* #1375：触屏 44px 命中区（桌面几何不变） */
+@media (pointer: coarse) {
+  .td-orders__bubble {
+    min-height: var(--spacer-40);
+  }
 }
 </style>

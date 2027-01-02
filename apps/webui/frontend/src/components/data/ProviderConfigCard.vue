@@ -475,8 +475,11 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 
-.provider-config__row-head:hover {
-  background: var(--bg-overlay-l1);
+/* #1375：hover 仅细指针设备生效，防触摸粘滞 */
+@media (hover: hover) {
+  .provider-config__row-head:hover {
+    background: var(--bg-overlay-l1);
+  }
 }
 
 .provider-config__name {
