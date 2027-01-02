@@ -32,7 +32,9 @@ DSH 会话日志：`~/.dsh/sessions/--<cwd 转义>--/<session>/session.v4.jsonl.
                   `mkdir -p .cache` 的脚手架，以及 `git status` / `git log` /
                   `git branch --show-current` 这类只读状态查询（#1409 扩展只读 git 子命令
                   `diff` / `rev-parse` / `ls-files` / `ls-remote` / `merge-base` /
-                  `for-each-ref` 与只读脚本 `flaky_lookup.py`）。
+                  `for-each-ref` 与只读脚本 `flaky_lookup.py`；#1415 补 `python3 --version`
+                  （`-V`）、`file`、`{ … }` 分组与 git 全局只读选项
+                  `-C` / `-c` / `--git-dir` / `--work-tree` / `--no-pager` / `--paginate`）。
   类型声明豁免（#316 AC6，与命令类型无关）`error: string | null`、`error: ok ? null : ...`
                   这类「声明形状」来自契约/源码内容，同样不计入；只认有限形状，
                   `error: boom` / `error: disk full` 仍是失败。
@@ -235,10 +237,14 @@ EXPECTED_RED_REVERSE = "expect-red"
 # 这类只读状态查询。#1409：`flaky_lookup.py` 纳入只读脚本，只读 git 子命令扩展
 # `diff` / `rev-parse` 与同类无写副作用查询（`ls-files` / `ls-remote` / `merge-base` /
 # `for-each-ref`）；`--output`、`fetch`、`worktree add/remove` 等写形态仍非只读。
+# #1415：补 retro-5 残余缺口——无脚本的 `python`/`python3 --version`（`-V`）只读（`-c`/`-m`
+# 仍拒绝）、`file` 只读查询、shell 分组 `{`/`}` 按控制词逐段判定、git 子命令判定先跳过公认
+# 的全局只读选项（`-C` / `-c` / `--git-dir` / `--work-tree` / `--no-pager` / `--paginate`）。
 READ_ONLY_SEGMENT_HEADS = frozenset(
     {
         "cat", "grep", "rg", "head", "tail", "wc", "ls", "echo", "printf",
         "cd", "pwd", "sort", "uniq", "cut", "stat", "true", "read", "[", "test",
+        "file",
     }
 )
 READ_ONLY_GIT_SUBCOMMANDS = frozenset(
@@ -257,11 +263,23 @@ _FLAKY_LOOKUP_SCRIPT = "flaky_lookup.py"
 _READ_ONLY_SCRIPTS = frozenset(
     {_CONTRACT_SLICE_SCRIPT, _CHECK_LEDGER_SCRIPT, _FLAKY_LOOKUP_SCRIPT}
 )
-# 控制结构关键字（#1284）：`for` 头部无害；`do` / `then` / `else` / `elif` / `if` 剥离后
-# 继续按普通段递归判定体命令；`done` / `fi` 只有不带其它参数（安全重定向已剥离）时豁免。
-_SHELL_PREFIX_KEYWORDS = frozenset({"do", "then", "else", "elif", "if"})
-_SHELL_CLOSING_KEYWORDS = frozenset({"done", "fi"})
+# 控制结构关键字（#1284 / #1415）：`for` 头部无害；`do` / `then` / `else` / `elif` / `if`
+# 与 shell 分组 `{` 剥离后继续按普通段递归判定体命令；`done` / `fi` / `}` 只有不带其它参数
+# （安全重定向已剥离）时豁免。组内写命令/门禁命令仍整体非只读。
+_SHELL_PREFIX_KEYWORDS = frozenset({"do", "then", "else", "elif", "if", "{"})
+_SHELL_CLOSING_KEYWORDS = frozenset({"done", "fi", "}"})
 _SHELL_FOR_KEYWORD = "for"
+# git 全局只读选项（#1415）：判定子命令前跳过公认无写副作用的全局选项；取值选项接受
+# `-C <path>` / `-C<path>` / `-c <name>=<value>` / `--git-dir=<dir>` 等形态，未知全局选项
+# 不跳过（保守判非只读）。
+_GIT_GLOBAL_READ_ONLY_FLAGS = frozenset(
+    {
+        "--no-pager", "-P", "--paginate", "--no-optional-locks", "--bare",
+        "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs",
+        "--icase-pathspecs", "--no-replace-objects",
+    }
+)
+_GIT_GLOBAL_READ_ONLY_VALUE_OPTS = frozenset({"-C", "-c", "--git-dir", "--work-tree"})
 # `git branch` 的写形态（#1284）：出现任一即整段非只读；只放行显式列出的展示选项。
 _GIT_BRANCH_WRITE_OPTS = frozenset(
     {
@@ -690,6 +708,59 @@ def _git_branch_is_read_only(args: list[str]) -> bool:
     return all(arg in _GIT_BRANCH_READ_ONLY_OPTS for arg in args)
 
 
+def _git_args_after_read_only_globals(args: list[str]) -> list[str] | None:
+    """跳过公认的 git 全局只读选项，返回从子命令开始的参数（#1415）。
+
+    识别 `-C <path>` / `-c <name>=<value>` / `--git-dir` / `--work-tree`（含 `--opt=value`
+    与 `-C<path>` / `-c<name>=<value>` 粘连形态），以及 `--no-pager` / `--paginate` 等无值
+    选项；取值选项缺值、或遇到未知的全局选项 token 返回 None（保守判非只读，避免把
+    `--unknown diff` 一类误当只读子命令）。
+    """
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg in _GIT_GLOBAL_READ_ONLY_FLAGS:
+            index += 1
+            continue
+        if arg in _GIT_GLOBAL_READ_ONLY_VALUE_OPTS:
+            if index + 1 >= len(args):
+                return None
+            index += 2
+            continue
+        if arg.startswith(("--git-dir=", "--work-tree=")):
+            index += 1
+            continue
+        if (arg.startswith("-C") or arg.startswith("-c")) and len(arg) > 2:
+            index += 1
+            continue
+        if arg.startswith("-"):
+            return None  # 未知全局选项：保守判非只读（避免把 `--unknown diff` 当只读）
+        break
+    return args[index:]
+
+
+def _python_is_version_query(args: list[str]) -> bool:
+    """`python` / `python3` 无脚本的 `--version`（等价 `-V`）视为无害只读（#1415）。
+
+    只认解释器自身选项：出现脚本/参数、`-c` / `-m` 与取值短选项 `-W` / `-X`（含组合与
+    粘连形态）时返回 False——`python3 -c ...` / `python3 -m ...` 仍拒绝，
+    `python3 script.py --version` 的 `--version` 属于脚本而不是解释器。
+    """
+    if "--version" not in args and "-V" not in args:
+        return False
+    for arg in args:
+        if arg.startswith("--"):
+            continue  # 长选项（`--version` 等）本身无副作用
+        if not arg.startswith("-"):
+            return False  # 有脚本 / 位置参数：不是解释器自身版本查询
+        letters = arg[1:]
+        if not letters or not letters.isalpha():
+            return False  # 裸 `-` / `-W ignore` 一类保守拒绝
+        if any(ch in letters for ch in ("c", "m", "W", "X")):
+            return False  # `-c` / `-m` 与取值短选项 `-W` / `-X` 仍拒绝（含组合/粘连）
+    return True
+
+
 def _tokens_are_read_only(tokens: list[str]) -> bool:
     while len(tokens) > 1 and _ASSIGNMENT_RE.match(tokens[0]):
         tokens = tokens[1:]  # 去掉前置 VAR=value，只看真正的命令
@@ -717,9 +788,12 @@ def _tokens_are_read_only(tokens: list[str]) -> bool:
     if head == "mkdir":
         return _mkdir_is_cache_scaffold(args)
     if head == "git":
-        if args and args[0] == "branch":
-            return _git_branch_is_read_only(args[1:])
-        if any(arg in READ_ONLY_GIT_SUBCOMMANDS for arg in args[:2]):
+        git_args = _git_args_after_read_only_globals(args)
+        if not git_args:
+            return False
+        if git_args[0] == "branch":
+            return _git_branch_is_read_only(git_args[1:])
+        if git_args[0] in READ_ONLY_GIT_SUBCOMMANDS:
             if any(
                 arg == "--output" or arg.startswith("--output=") for arg in args
             ):
@@ -737,6 +811,8 @@ def _tokens_are_read_only(tokens: list[str]) -> bool:
     if script_name in _READ_ONLY_SCRIPTS:
         return True
     if head in ("python", "python3") and args:
+        if _python_is_version_query(args):
+            return True
         python_script = Path(args[0]).name
         if python_script in _READ_ONLY_SCRIPTS:
             return True

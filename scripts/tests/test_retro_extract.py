@@ -510,6 +510,179 @@ echo "--- handoff 1280 tail ---"; tail -40 .cache/handoff/2026-12-30-1280-close.
                     retro_extract.masked_failure_line("rc=1\n", command)[0], "rc!=0"
                 )
 
+    # #1415：retro-5 窗口残余只读缺口（#1409 后 22 会话 2 条假阳性 + #1409 handoff
+    # 的 `git -C`/`git -c` 残缺）。四条缺口各有正控，写形态/`-c`/`-m`/门禁拒绝不变。
+    def test_python_version_query_is_read_only_but_c_and_m_are_rejected(self) -> None:
+        for command in ("python3 --version", "python --version", "python3 -V", "python -V"):
+            with self.subTest(command=command):
+                self.assertTrue(retro_extract.is_read_only_command(command))
+        self.assertIsNone(retro_extract.masked_failure_line("FAILED\n", "python3 --version"))
+        for command in (
+            "python3 -c 'print(1)'",
+            "python3 -c 'print(1)' --version",
+            "python3 -m flaky_lookup",
+            "python3 -m json.tool x.json",
+            "python -c 'import os'",
+            "python3 script.py --version",
+            "python3 -Wignore --version",
+            "python3 -Xdev --version",
+        ):
+            with self.subTest(command=command):
+                self.assertFalse(retro_extract.is_read_only_command(command))
+        self.assertEqual(
+            retro_extract.masked_failure_line("rc=1\n", "python3 -c 'print(1)'")[0], "rc!=0"
+        )
+        self.assertEqual(
+            retro_extract.masked_failure_line("error: boom\n", "python3 -m json.tool x.json")[0],
+            "error:",
+        )
+
+    def test_file_query_is_read_only(self) -> None:
+        for command in (
+            "file apps/webui/frontend/public/icons/material/python.svg",
+            "file .cache/material-icon-meta.json",
+            "file apps/webui/frontend/public/icons/material/python.svg "
+            "apps/webui/frontend/public/icons/material/LICENSE",
+        ):
+            with self.subTest(command=command):
+                self.assertTrue(retro_extract.is_read_only_command(command))
+        self.assertIsNone(
+            retro_extract.masked_failure_line("rc=1\n", "file .cache/material-icon-meta.json")
+        )
+
+    def test_shell_group_braces_are_checked_segmentwise(self) -> None:
+        for command in (
+            "{ echo a; cat b; }",
+            "echo x; { cat b; }",
+            'for f in .cache/gate/last-status-*; do [ -f "$f" ] && '
+            '{ echo "--- $f"; head -c 300 "$f"; echo; }; done',
+            '{ echo "--- $f"; head -c 300 "$f"; echo; } 2>/dev/null',
+        ):
+            with self.subTest(command=command):
+                self.assertTrue(retro_extract.is_read_only_command(command))
+        for command in (
+            "{ rm x; }",
+            "{ ./scripts/gate.sh test; }",
+            'for f in a b; do [ -f "$f" ] && { echo "--- $f"; ./scripts/gate.sh build; }; done',
+            "echo x; { cat b; } && ./scripts/gate.sh test",
+            "{ cat b; } > .cache/out.txt",
+        ):
+            with self.subTest(command=command):
+                self.assertFalse(retro_extract.is_read_only_command(command))
+        self.assertEqual(
+            retro_extract.masked_failure_line(
+                "rc=1\n",
+                'for f in a b; do [ -f "$f" ] && { echo "--- $f"; ./scripts/gate.sh build; }; done',
+            )[0],
+            "rc!=0",
+        )
+
+    def test_git_global_read_only_options_are_skipped_before_subcommand(self) -> None:
+        for command in (
+            "git -C /data/projects/dztrader diff",
+            "git -C . status --porcelain",
+            "git -C .agents/worktrees/fix/issue-1415-retro-readonly-classification diff --stat",
+            "git -C/data/projects/dztrader diff",
+            "git -c color.ui=false diff",
+            "git -ccolor.ui=false diff",
+            "git -c core.pager=cat log --oneline -4",
+            "git --git-dir=.git rev-parse HEAD",
+            "git --git-dir .git rev-parse HEAD",
+            "git --work-tree=. status",
+            "git --work-tree . status",
+            "git --no-pager diff",
+            "git --paginate log --oneline -3",
+            "git -C /data/projects/dztrader --no-pager -c color.ui=false diff "
+            "-- scripts/retro_extract.py",
+            "git -C /data/projects/dztrader branch --show-current",
+            "git -C /data/projects/dztrader diff; git -C /data/projects/dztrader status --porcelain",
+        ):
+            with self.subTest(command=command):
+                self.assertTrue(retro_extract.is_read_only_command(command))
+        self.assertIsNone(
+            retro_extract.masked_failure_line("rc=1\n", "git -C /data/projects/dztrader diff")
+        )
+        self.assertIsNone(
+            retro_extract.masked_failure_line(
+                "FAILED tests/x.py::test_a\n", "git -c color.ui=false diff"
+            )
+        )
+        for command in (
+            "git -C /data/projects/dztrader diff --output=.cache/diff.txt",
+            "git -C /data/projects/dztrader fetch",
+            "git -c protocol.version=2 fetch origin main",
+            "git -C /data/projects/dztrader worktree add /tmp/wt -b x",
+            "git -C /data/projects/dztrader worktree remove /tmp/wt",
+            "git -C /data/projects/dztrader push origin main",
+            "git -C /data/projects/dztrader branch -d x",
+            "git -C /data/projects/dztrader commit -m x",
+            "git --git-dir=.git fetch",
+            "git --no-pager fetch",
+            "git -C",
+            "git -C .",
+            "git -c color.ui=false",
+            "git --unknown diff",
+            "git -C /data/projects/dztrader --unknown diff",
+            "git --exec-path=/tmp diff",
+        ):
+            with self.subTest(command=command):
+                self.assertFalse(retro_extract.is_read_only_command(command))
+        for command in (
+            "git -C /data/projects/dztrader diff --output=.cache/diff.txt",
+            "git -C /data/projects/dztrader fetch",
+            "git -C /data/projects/dztrader worktree add /tmp/wt -b x",
+            "git -C /data/projects/dztrader branch -d x",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(
+                    retro_extract.masked_failure_line("error: boom\n", command)[0], "error:"
+                )
+                self.assertEqual(
+                    retro_extract.masked_failure_line("rc=3\n", command)[0], "rc!=0"
+                )
+
+    def test_retro5_real_session_false_positive_shapes_are_exempt(self) -> None:
+        # #1409 Spec L2（ceedab2d…）：复合命令含 `python3 --version`，整条被判非只读，
+        # 读到 §4.2 文档正文的 `FAILED` 被记 masked failure。
+        spec_review = (
+            "echo '=== retro-evidence 4.2 ==='; "
+            "python3 scripts/contract_slice.py docs/agents/retro-evidence.md §4.2; "
+            "echo '=== retro-evidence 4.3 ==='; "
+            "python3 scripts/contract_slice.py docs/agents/retro-evidence.md §4.3; "
+            "echo '=== base script block lines ==='; "
+            "git grep -n -e 'contract_slice.py' -e 'check_ledger.py' "
+            "-e '_CONTRACT_SLICE_SCRIPT' -e '_CHECK_LEDGER_SCRIPT' 86d74dd2 "
+            "-- scripts/retro_extract.py; "
+            "echo '=== gate dir ==='; ls -la .cache/gate 2>&1 | head -20; "
+            "echo '=== tests list ==='; python3 --version; "
+            "git grep -n -e '^class ' -e '    def test_' "
+            "-- scripts/tests/test_retro_extract.py | wc -l; "
+            "git grep -n -e '^class ' -- scripts/tests/test_retro_extract.py"
+        )
+        self.assertTrue(retro_extract.is_read_only_command(spec_review))
+        self.assertIsNone(
+            retro_extract.masked_failure_line("`FAILED` / `FAIL:` 仍照常计入。\n", spec_review)
+        )
+        # #1374 Spec L2（094e0fdf…）：`file` 与 shell 分组 `{ … }` 都不在只读集合，
+        # 读 `.cache/gate/last-status-*` 里存量 `rc=3` 槽位被记 rc!=0。
+        icon_review = (
+            'echo "=== MATERIAL DIR ==="; '
+            "ls -la apps/webui/frontend/public/icons/material/; "
+            'echo "=== SVG COUNT ==="; '
+            "ls -1 apps/webui/frontend/public/icons/material/*.svg | wc -l; "
+            'echo "=== FILE TYPES ==="; '
+            "file apps/webui/frontend/public/icons/material/python.svg "
+            "apps/webui/frontend/public/icons/material/LICENSE "
+            "apps/webui/frontend/public/icons/material/VENDORED.md; "
+            'echo "=== GATE SLOTS ==="; '
+            'ls -l .cache/gate/last-status-* 2>/dev/null || echo "(no slot files)"; '
+            'echo "=== SLOT HEADERS ==="; '
+            "for f in .cache/gate/last-status-*; do "
+            '[ -f "$f" ] && { echo "--- $f"; head -c 300 "$f"; echo; }; done'
+        )
+        self.assertTrue(retro_extract.is_read_only_command(icon_review))
+        self.assertIsNone(retro_extract.masked_failure_line("rc=3\n", icon_review))
+
     def test_control_structure_bodies_are_checked_segmentwise(self) -> None:
         for command in (
             'for f in .cache/gate/last-status-*; do [ -f "$f" ] && cat "$f"; done 2>/dev/null',
