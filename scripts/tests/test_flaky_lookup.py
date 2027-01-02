@@ -28,6 +28,7 @@ stdout / stderr / 退出码是否守住输出预算与只读语义。
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 import tempfile
@@ -188,6 +189,26 @@ class FlakyLookupFilterTest(FixtureBase):
         self.assertEqual(res.returncode, 1)
         self.assertEqual(res.stdout, "")
 
+    def test_empty_filter_pattern_is_usage_error(self) -> None:
+        for bad in ("", "   "):
+            res = self.run_fixture(bad)
+            self.assertEqual(res.returncode, 2, repr(bad))
+            self.assertEqual(res.stdout, "", repr(bad))
+
+    def test_observe_marker_at_clip_boundary_is_anchored(self) -> None:
+        # 76 字符预算下，`观察` 恰从被 `…` 顶掉的 budget-1 位置开始 → 仍须从该标记截取
+        disposition = "丙" * 75 + "观察二次复发按规则 3 开票"
+        row = (
+            "| `BoundaryTest.ObserveCase`（`apps/demo/tests/boundary_test.cpp:1`）"
+            " | Linux / `libs-rest` | 症状 E | 证据 E | " + disposition + " |"
+        )
+        ledger = self.tmp / "boundary.md"
+        ledger.write_text(FIXTURE_HEADER + row + "\n", encoding="utf-8")
+        res = run_cli("--file", str(ledger), "BoundaryTest")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        summary = res.stdout.splitlines()[0]
+        self.assertTrue(summary.split(" | ", 3)[3].startswith("观察"), summary)
+
     def test_long_row_summary_budget_and_buried_fixed_marker(self) -> None:
         res = self.run_fixture("VeryLongFixtureTest")
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -256,8 +277,8 @@ class FlakyLookupFullAndEdgeTest(FixtureBase):
 
 
 class FlakyLookupRealLedgerTest(unittest.TestCase):
-    def _expected_lines(self, needle: str) -> list[int]:
-        lines = REAL_LEDGER.read_text(encoding="utf-8").splitlines()
+    @staticmethod
+    def _expected_lines(lines: list[str], needle: str) -> list[int]:
         return [
             number
             for number, line in enumerate(lines, start=1)
@@ -266,27 +287,34 @@ class FlakyLookupRealLedgerTest(unittest.TestCase):
 
     def test_strategy_controller_query_is_compact_and_complete(self) -> None:
         before = REAL_LEDGER.read_bytes()
+        lines = REAL_LEDGER.read_text(encoding="utf-8").splitlines()
+        # 独立 oracle：从原行现取 `已修：#N`（登记表会持续追加行，不钉死历史 N 与命中数）
+        fixed_re = re.compile(r"已修[：:]\s*#(\d+)")
         for needle in ("StrategyControllerTest", "strategy_controller_test.cpp"):
-            expected = self._expected_lines(needle)
+            expected = self._expected_lines(lines, needle)
             self.assertGreaterEqual(len(expected), 2, needle)
             res = run_cli(needle)
             self.assertEqual(res.returncode, 0, res.stderr)
             summaries = res.stdout.splitlines()
-            self.assertGreaterEqual(len(summaries), len(expected))
+            self.assertEqual(len(summaries), len(expected), res.stdout)
             by_label = {line.split(" | ", 1)[0]: line for line in summaries}
+            self.assertEqual(set(by_label), {f"L{number}" for number in expected})
             for number in expected:
-                label = f"L{number}"
-                self.assertIn(label, by_label)
-                summary = by_label[label]
+                summary = by_label[f"L{number}"]
                 self.assertLessEqual(len(summary), MAX_SUMMARY_CHARS)
-                self.assertIn("已修：#1394", summary)
-                self.assertIn("StrategyControllerTest", summary)
-            for number in expected[:2]:
+                parts = summary.split(" | ", 3)
+                self.assertEqual(len(parts), 4, summary)
+                self.assertEqual(parts[0], f"L{number}")
+                self.assertTrue(parts[1] and parts[2] and parts[3], summary)
+                marker = fixed_re.search(lines[number - 1])
+                if marker:
+                    self.assertIn(f"已修：#{marker.group(1)}", parts[3], summary)
+            for number in expected:
                 full = run_cli("--full", str(number))
                 self.assertEqual(full.returncode, 0, full.stderr)
                 self.assertEqual(
                     full.stdout,
-                    REAL_LEDGER.read_text(encoding="utf-8").splitlines()[number - 1] + "\n",
+                    lines[number - 1] + "\n",
                 )
         self.assertEqual(REAL_LEDGER.read_bytes(), before)
 

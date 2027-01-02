@@ -27,7 +27,7 @@
 
 过滤命中时每行一条摘要（硬上限 240 字符，截断用 `…`）：
 
-    L<表行号> | <测试名（首格，截断 ~120 字符）> | <平台 / 分片> | <处置摘要（截断 ~80 字符）>
+    L<表行号> | <测试名（首格，截断 ~120 字符）> | <平台 / 分片（截断 ~34 字符）> | <处置摘要（截断 ~80 字符）>
 
 - 表行号 = `docs/agents/flaky-tests.md` 中的物理行号（1 起）。
 - 处置摘要优先抽 `已修：#N` 短标记（即使它埋在处置列后段也抽出来，N 可回原行核对）；
@@ -39,7 +39,7 @@
 
     0  命中至少一条 / --full 打印成功 / --help / --selftest 通过
     1  无命中（stdout 为空）/ --selftest 失败
-    2  参数或环境错误（缺过滤模式、未知参数、文件不可读、缺 `## 登记表` 小节、
+    2  参数或环境错误（缺 / 空过滤模式、未知参数、文件不可读、缺 `## 登记表` 小节、
        表行损坏、`--full` 指向非数据行等）
 
 脚本只读打开登记表，不产生任何写操作（不产生 git 脏改动）。
@@ -58,7 +58,7 @@ DEFAULT_LEDGER = REPO_ROOT / "docs" / "agents" / "flaky-tests.md"
 
 TABLE_HEADING = "## 登记表"
 MAX_SUMMARY_CHARS = 240
-TEST_BUDGET = 118
+TEST_NAME_BUDGET = 120
 PLATFORM_BUDGET = 34
 DISPOSITION_BUDGET = 76
 SEPARATOR = " | "
@@ -196,7 +196,7 @@ def summarize_disposition(cell: str, budget: int = DISPOSITION_BUDGET) -> str:
     if len(text) > budget:
         for pattern in (RE_PENDING, RE_OBSERVE):
             match = pattern.search(text)
-            if match and match.start() >= budget:
+            if match and match.start() >= budget - 1:
                 return clip_text(text[match.start() :], budget)
     return head
 
@@ -204,15 +204,12 @@ def summarize_disposition(cell: str, budget: int = DISPOSITION_BUDGET) -> str:
 def format_summary(row: Row) -> str:
     """把一条登记行压成 ≤240 字符单行摘要。"""
     label = f"L{row.lineno}"
-    available = MAX_SUMMARY_CHARS - len(label) - 3 * len(SEPARATOR)
-    platform_budget = PLATFORM_BUDGET
-    disposition_budget = DISPOSITION_BUDGET
-    test_budget = available - platform_budget - disposition_budget
-    if test_budget < 0:
-        # 极端长行号（物理行号 ≥ 5 位）时才触发的兜底：按比例压缩后仍守住 240 硬上限
-        platform_budget = max(0, available // 4)
-        disposition_budget = max(0, available // 3)
-        test_budget = max(0, available - platform_budget - disposition_budget)
+    content_budget = MAX_SUMMARY_CHARS - len(label) - 3 * len(SEPARATOR)
+    # 平台 ~34、处置 ~80（76），余下给测试名（~120）；行号异常长时按比例压缩仍守住 240
+    platform_budget = min(PLATFORM_BUDGET, max(0, content_budget // 3))
+    disposition_budget = min(DISPOSITION_BUDGET, max(0, content_budget // 3))
+    remaining = max(0, content_budget - platform_budget - disposition_budget)
+    test_budget = min(TEST_NAME_BUDGET, remaining)
     fields = (
         label,
         clip_text(_clean(row.test), test_budget),
@@ -292,6 +289,8 @@ def selftest() -> tuple[bool, str]:
     check("case-insensitive", len(filter_rows(rows, ["selftest.alpha"])) == 1, "case filter")
     check("and semantics", len(filter_rows(rows, ["SelfTest", "Alpha"])) == 1, "and filter")
     check("no hit", filter_rows(rows, ["NoSuchSelfTest"]) == [], "expected empty")
+    boundary = summarize_disposition("丙" * 75 + "观察二次复发按规则 3 开票", 76)
+    check("observe marker at clip boundary", boundary.startswith("观察"), boundary)
 
     long_hits = filter_rows(rows, ["SelfTest.Long"])
     check("long hit", len(long_hits) == 1, str(len(long_hits)))
@@ -348,13 +347,13 @@ def build_parser() -> argparse.ArgumentParser:
         ),
         epilog=(
             "输出格式：每命中行一行摘要 ≤240 字符\n"
-            "    L<表行号> | <测试名截断 ~120> | <平台> | <处置摘要截断 ~80>\n"
+            "    L<表行号> | <测试名截断 ~120> | <平台截断 ~34> | <处置摘要截断 ~80>\n"
             "  --full <行号> 才原样打印完整行；不命中 stdout 为空。\n"
             "\n"
             "退出码：\n"
             "    0  命中至少一条 / --full 成功 / --help / --selftest 通过\n"
             "    1  无命中（stdout 为空）/ --selftest 失败\n"
-            "    2  参数或环境错误（缺过滤模式、未知参数、文件不可读、缺 `## 登记表`、\n"
+            "    2  参数或环境错误（缺 / 空过滤模式、未知参数、文件不可读、缺 `## 登记表`、\n"
             "       表行损坏、--full 指向非数据行）\n"
             "\n"
             "示例：\n"
@@ -411,6 +410,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--full cannot be combined with filter patterns")
     if args.full is None and not args.patterns:
         parser.error("missing filter pattern (or use --full <line>)")
+    if any(not pattern.strip() for pattern in args.patterns):
+        parser.error("empty filter pattern")
 
     try:
         rows = load_rows(args.file)
