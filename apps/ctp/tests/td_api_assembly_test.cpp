@@ -374,13 +374,46 @@ protected:
         return ok ? ctp_id : 0;
     }
 
-    /// 等待 Ready 首查（转账流水）完成并交付其回调，避免后续计数断言被首查干扰。
+    /// Ready 翻转帧束结算判据（#1427）：事件 dispatch 写 NOTIFY_TD_CONNECTED / ACCOUNT_STATUS，
+    /// 随后主循环 sweep 的 update_status 按序写 FRAME_TD_RTN_STATUS(Ready) → FRAME_RTN_PROGRESS。
+    /// 只等 state=Ready 时尾帧 RTN_PROGRESS 可能尚未落帧，frames_ 基线会漏 1 帧（修复前 CI 实得
+    /// 34 / 期望 33、:3259）；按通道顺序确认 Ready 状态帧之后已出现配套进度帧（可观察判据，
+    /// 无固定 sleep / 不放大等待窗口）。
+    [[nodiscard]] bool ready_transition_frames_settled() const {
+        bool ready_status_seen = false;
+        for (const auto& frame : frames_) {
+            const shm::FrameView view{frame.get()};
+            if (view.type() == dztrader::FRAME_TD_RTN_STATUS &&
+                std::string_view(view.ext_inst_id()) == kAccountId) {
+                ready_status_seen = false;
+                const auto* data = view.ext_inst_payload();
+                const auto size = view.ext_inst_payload_size();
+                try {
+                    const auto status =
+                        nlohmann::json::parse(reinterpret_cast<const char*>(data),
+                                              reinterpret_cast<const char*>(data) + size);
+                    ready_status_seen = status.value("state", std::string()) == "Ready";
+                } catch (...) {
+                    // 非 JSON 状态帧不参与判定（不掩盖后续帧扫描）。
+                }
+            } else if (ready_status_seen && view.type() == dztrader::FRAME_RTN_PROGRESS &&
+                       std::string_view(view.ext_inst_id()) == kAccountId) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// 等待 Ready 首查（转账流水）完成并交付其回调，并等 Ready 翻转帧束（TD_RTN_STATUS →
+    /// RTN_PROGRESS）全部落帧，避免后续计数断言被首查 / 尾帧干扰（#1427）。
     void settle_ready_first_queries() {
         ASSERT_TRUE(wait_until([this] {
             auto guard = backend().lock();
             return backend().transfer_serial_query_requests.size() >= 1u;
         }));
         ASSERT_TRUE(pump_until([this] { return backend().pending_callback_count() == 0; }));
+        ASSERT_TRUE(wait_until([this] { return ready_transition_frames_settled(); }))
+            << "ready transition status/progress frame pair must settle before frame baseline";
     }
 
     /// 有界泵：交替交付测试后端回调与检查谓词（直到谓词成立或超时）。
