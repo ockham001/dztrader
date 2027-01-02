@@ -611,6 +611,13 @@ describe('UserManagementView · 原生表格列宽（#1180，共享列宽引擎�
     expect(pageWidths(BLACKLIST_PAGE)).toEqual({ ip: 132 })
     expect(pageWidths(WHITELIST_PAGE)).toEqual({})
 
+    // #1378：页签迁到共享 Tabs（角色组 + aria-pressed），计数徽标统一 .ds-tab__count
+    const tabsRoot = w.find('.um-tabs')
+    expect(tabsRoot.attributes('role')).toBe('group')
+    expect(tabsRoot.attributes('aria-label')).toBe('IP 名单')
+    expect(tabsRoot.findAll('.ds-tab__count')).toHaveLength(2)
+    expect(tabsRoot.find('.ds-tab.is-active').text()).toContain('黑名单')
+
     const whiteTab = w.findAll('button.ds-tab').find(b => b.text().includes('白名单'))!
     await whiteTab.trigger('click')
     await w.vm.$nextTick()

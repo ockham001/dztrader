@@ -173,10 +173,13 @@ describe('TdAccountTransferDialog · 表单语义与基本校验', () => {
     const outBtn = bodyDom().find('[data-test="td-transfer-direction-out"]')
     expect(inBtn.attributes('aria-pressed')).toBe('true')
     expect(outBtn.attributes('aria-pressed')).toBe('false')
-    // 方向切换用中性选中态（不引入红涨绿跌色）
-    expect(inBtn.classes()).toContain('ds-btn--primary')
-    expect(outBtn.classes()).toContain('ds-btn--secondary')
+    // 方向切换用共享分段控件（#1378）：选中态靠 is-active（中性选中色，不引入红涨绿跌色）
+    expect(inBtn.classes()).toContain('ds-segmented__item')
+    expect(inBtn.classes()).toContain('is-active')
+    expect(outBtn.classes()).toContain('ds-segmented__item')
+    expect(outBtn.classes()).not.toContain('is-active')
     expect(outBtn.classes()).not.toContain('ds-btn--danger')
+    expect(outBtn.classes()).not.toContain('ds-btn--secondary')
     expect(bodyDom().find('[data-test="td-transfer-direction-hint"]').text()).toContain('银行账户转入期货账户')
     expect(bodyDom().find('[data-test="td-transfer-direction-hint"]').text()).toContain('202001')
 
@@ -1088,14 +1091,15 @@ describe('TdAccountTransferDialog · 当日流水 tab（#933）', () => {
     expect(inBtn.attributes('aria-pressed')).toBe('true')
     expect(outBtn.attributes('aria-pressed')).toBe('false')
     expect(serialsBtn.attributes('aria-pressed')).toBe('false')
-    expect(serialsBtn.classes()).toContain('ds-btn--secondary')
+    expect(serialsBtn.classes()).toContain('ds-segmented__item')
+    expect(serialsBtn.classes()).not.toContain('is-active')
     expect(tdApi.getTransfers).not.toHaveBeenCalled()
 
     await serialsBtn.trigger('click')
     await flushPromises()
 
     expect(serialsBtn.attributes('aria-pressed')).toBe('true')
-    expect(serialsBtn.classes()).toContain('ds-btn--primary')
+    expect(serialsBtn.classes()).toContain('is-active')
     expect(inBtn.attributes('aria-pressed')).toBe('false')
     expect(outBtn.attributes('aria-pressed')).toBe('false')
     // 只带 accounts:[accountId]；缺省 date 由服务端解释为当前交易日

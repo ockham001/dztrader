@@ -41,6 +41,13 @@ describe('SettingsView', () => {
     expect(w.text()).toContain('WebUI')
     expect(w.text()).toContain('主进程')
     expect(w.text()).toContain('日志')
+    // #1378：页签迁到共享 Tabs（按钮组 role=group + aria-pressed）
+    const tabsRoot = w.find('.settings-view__tabs')
+    expect(tabsRoot.attributes('role')).toBe('group')
+    expect(tabsRoot.attributes('aria-label')).toBe('系统设置分区')
+    expect(tabsRoot.findAll('.ds-tab')).toHaveLength(4)
+    expect(tabsRoot.findAll('.ds-tab[aria-pressed]')).toHaveLength(4)
+    expect(tabsRoot.find('.ds-tab.is-active').text().trim()).toBe('事件通道')
   })
 
   // #847：日志级别控制从日志页移入系统设置，成为「日志」页签

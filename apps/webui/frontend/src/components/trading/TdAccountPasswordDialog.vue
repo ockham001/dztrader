@@ -20,6 +20,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import Modal from '@/components/shared/Modal.vue'
 import Icon from '@/components/shared/Icon.vue'
+import SegmentedControl from '@/components/shared/SegmentedControl.vue'
 import { useFieldId } from '@/composables/useFieldId'
 import { tdApi } from '@/api/td'
 import { ApiTimeoutError } from '@/api/client'
@@ -56,9 +57,9 @@ const CURRENCY_MAX_BYTES = 3
 
 type Step = 'form' | 'confirm' | 'waiting' | 'unconfirmed' | 'success' | 'failed'
 
-const TYPE_OPTIONS: ReadonlyArray<{ value: TdPasswordType; label: string }> = [
-  { value: 'U', label: '交易登录密码' },
-  { value: 'A', label: '资金密码' },
+const TYPE_OPTIONS: ReadonlyArray<{ value: TdPasswordType; label: string; dataTest: string }> = [
+  { value: 'U', label: '交易登录密码', dataTest: 'td-password-type-U' },
+  { value: 'A', label: '资金密码', dataTest: 'td-password-type-A' },
 ]
 
 const TYPE_HINT: Record<TdPasswordType, string> = {
@@ -332,19 +333,14 @@ onBeforeUnmount(() => {
           交易账户：<strong>{{ accountDisplay }}</strong>
           <span v-if="accountDisplay !== accountId">（{{ accountId }}）</span>
         </p>
-        <div class="td-password__types" role="group" aria-label="密码类型">
-          <button
-            v-for="option in TYPE_OPTIONS"
-            :key="option.value"
-            type="button"
-            class="ds-btn ds-btn--sm"
-            :class="passwordType === option.value ? 'ds-btn--primary' : 'ds-btn--secondary'"
-            :aria-pressed="passwordType === option.value"
-            :disabled="pending"
-            :data-test="`td-password-type-${option.value}`"
-            @click="selectType(option.value)"
-          >{{ option.label }}</button>
-        </div>
+        <SegmentedControl
+          :model-value="passwordType"
+          :options="TYPE_OPTIONS"
+          label="密码类型"
+          :disabled="pending"
+          class="td-password__types"
+          @update:model-value="selectType"
+        />
         <p class="td-password__hint" data-test="td-password-type-hint">{{ typeHint }}</p>
 
         <div class="dialog-field">

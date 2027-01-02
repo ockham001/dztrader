@@ -2,6 +2,7 @@
 import { ref, reactive, watch, computed, onMounted } from 'vue'
 import Icon from '@/components/shared/Icon.vue'
 import Modal from '@/components/shared/Modal.vue'
+import Tabs from '@/components/shared/Tabs.vue'
 import TimePicker from '@/components/shared/TimePicker.vue'
 import type { EventShmConfigPatch } from '@/api/settings'
 import { formatBytes } from '@/composables/format'
@@ -26,6 +27,18 @@ type SettingsTab = 'event' | 'webui' | 'master' | 'log'
  * 变化（admin → 普通用户）时回落到「日志」，避免继续停在无权访问的页签上。
  */
 const tab = ref<SettingsTab>(auth.isAdmin ? 'event' : 'log')
+
+/** 页签项（#1378）：共享 Tabs；管理员 4 项，非管理员仅只读「日志」 */
+const TAB_ITEMS = computed<ReadonlyArray<{ value: SettingsTab; label: string }>>(() => (
+  auth.isAdmin
+    ? [
+        { value: 'event', label: '事件通道' },
+        { value: 'webui', label: 'WebUI' },
+        { value: 'master', label: '主进程' },
+        { value: 'log', label: '日志' },
+      ]
+    : [{ value: 'log', label: '日志' }]
+))
 
 watch(() => auth.isAdmin, (isAdmin) => {
   if (!isAdmin && tab.value !== 'log') tab.value = 'log'
@@ -166,12 +179,12 @@ async function saveWebui(): Promise<void> {
       <h1 class="page-title">系统设置</h1>
     </div>
 
-    <div class="ds-tabs settings-view__tabs">
-      <button v-if="auth.isAdmin" class="ds-tab" :class="{ 'is-active': tab === 'event' }" type="button" @click="tab = 'event'">事件通道</button>
-      <button v-if="auth.isAdmin" class="ds-tab" :class="{ 'is-active': tab === 'webui' }" type="button" @click="tab = 'webui'">WebUI</button>
-      <button v-if="auth.isAdmin" class="ds-tab" :class="{ 'is-active': tab === 'master' }" type="button" @click="tab = 'master'">主进程</button>
-      <button class="ds-tab" :class="{ 'is-active': tab === 'log' }" type="button" @click="tab = 'log'">日志</button>
-    </div>
+    <Tabs
+      v-model="tab"
+      :items="TAB_ITEMS"
+      label="系统设置分区"
+      class="settings-view__tabs"
+    />
 
     <!-- 事件通道 (契约 shm: page_size_mb 不可变; check_* 与 preload_points 可编辑, preload 内 null=删除) -->
     <div v-if="tab === 'event'" class="ds-card settings-view__card">

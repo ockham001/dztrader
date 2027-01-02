@@ -101,9 +101,10 @@ describe('#1375 按钮族 :hover 规则包在 @media (hover: hover) 内', () => 
 
 // 原生 `<button>` 豁免清单：每个类 -> 理由。豁免类必须在 DESIGN.md Buttons 段登记。
 const EXEMPT_NATIVE_BUTTON_CLASSES: Record<string, string> = {
-  'ds-tab': '页签（#1378 族：共享 .ds-tab 样式，不在 .ds-btn 家族）',
-  'strategy-file-workspace__tab': '工作区文件标签页 role=tab（#1378 页签族）',
-  'strategy-file-workspace__tab-close': '工作区标签页关闭（页签条内图标按钮，随页签族统一处理）',
+  'ds-tab': '页签（#1378 页签/分段族：共享 Tabs.vue 的 .ds-tab 原子，不在 .ds-btn 家族）',
+  'ds-segmented__item': '分段控件选项（#1378 族：共享 .ds-segmented 原子，不在 .ds-btn 家族）',
+  'strategy-file-workspace__tab': '工作区文件标签页 role=tab（#1378 页签/分段族复合变体，保留真实 tablist/tab）',
+  'strategy-file-workspace__tab-close': '工作区标签页关闭（#1378 页签/分段族复合变体：页签条内图标按钮，随页签族统一处理）',
   'ds-dropdown__trigger': '下拉选择器触发器（#1376 选择器族）',
   'ds-dropdown__item': '下拉选择器选项 role=menuitem（#1376 选择器族）',
   'ds-sync-select__trigger': '同步选择器触发器（#1376 选择器族）',

@@ -168,6 +168,12 @@ describe('TradingDataView（#246/#247/#248/#737 交易数据页壳 + 历史直�
     expect(wrapper.findAll('.ds-tab').map(node => node.text()))
       .toEqual(['委托', '成交', '持仓', '资金', '结算单', '转账流水'])
     expect(wrapper.find('[data-test="td-tab-orders"]').classes()).toContain('is-active')
+    // #1378：页签迁到共享 Tabs（按钮组 role=group + aria-pressed）
+    const tabsRoot = wrapper.find('.trading-data-view__tabs')
+    expect(tabsRoot.attributes('role')).toBe('group')
+    expect(tabsRoot.attributes('aria-label')).toBe('交易数据分区')
+    expect(wrapper.find('[data-test="td-tab-orders"]').attributes('aria-pressed')).toBe('true')
+    expect(wrapper.find('[data-test="td-tab-trades"]').attributes('aria-pressed')).toBe('false')
     expect(panelVisible(wrapper, '.orders-tab-stub')).toBe(true)
     expect(panelVisible(wrapper, '.trades-tab-stub')).toBe(false)
     expect(panelVisible(wrapper, '.positions-tab-stub')).toBe(false)

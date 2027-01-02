@@ -3,7 +3,7 @@
  * 交易账户出入金弹窗（#932；契约 rest §2.9.19 / 契约 td-account-ops / 契约 webui-ws §5 第 22 条）。
  *
  * - 顶部切换「入金」（银行→期货）/「出金」（期货→银行）/「当日流水」（#933 只读面板），
- *   默认入金；选中态用中性 `ds-btn--primary`（**不使用红涨绿跌色**）。字段：金额
+ *   默认入金；选中态由共享分段控件 `ds-segmented__item.is-active` 表达（中性选中色，**不使用红涨绿跌色**）。字段：金额
  *   （`inputmode=decimal`，> 0 且最多两位小数）、银行代码、银行账号、银行密码、资金密码、
  *   币种（默认 CNY 可编辑）、客户类型（个人默认 / 机构）；label↔input 经 `useFieldId` 配对，
  *   两个密码字段 `type="password"`。
@@ -39,6 +39,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import Modal from '@/components/shared/Modal.vue'
 import Icon from '@/components/shared/Icon.vue'
+import SegmentedControl from '@/components/shared/SegmentedControl.vue'
 import TdTransferSerialTab from '@/components/trading/TdTransferSerialTab.vue'
 import { useFieldId } from '@/composables/useFieldId'
 import { tdApi } from '@/api/td'
@@ -115,9 +116,16 @@ const DIRECTION_HINT: Record<TdTransferDirection, string> = {
   out: '出金：资金从期货账户转出至银行账户（交易代码 202002）。',
 }
 
-const CUST_TYPE_OPTIONS: ReadonlyArray<{ value: 0 | 1; label: string }> = [
-  { value: 0, label: '个人' },
-  { value: 1, label: '机构' },
+/** 顶部操作类型分段选项（#1378）：入金 / 出金 / 当日流水（当日流水是独立只读面板） */
+const TRANSFER_TAB_OPTIONS: ReadonlyArray<{ value: TransferTab; label: string; dataTest: string }> = [
+  { value: 'in', label: '入金', dataTest: 'td-transfer-direction-in' },
+  { value: 'out', label: '出金', dataTest: 'td-transfer-direction-out' },
+  { value: 'serials', label: '当日流水', dataTest: 'td-transfer-tab-serials' },
+]
+
+const CUST_TYPE_OPTIONS: ReadonlyArray<{ value: 0 | 1; label: string; dataTest: string }> = [
+  { value: 0, label: '个人', dataTest: 'td-transfer-cust-type-0' },
+  { value: 1, label: '机构', dataTest: 'td-transfer-cust-type-1' },
 ]
 
 const fieldId = useFieldId()
@@ -331,6 +339,15 @@ function selectDirection(next: TdTransferDirection): void {
 function selectSerialsTab(): void {
   if (pending.value || activeTab.value === 'serials') return
   activeTab.value = 'serials'
+}
+
+/** 操作类型分段切换（#1378）：serials → 当日流水，否则走方向切换（各自的 pending 守卫保留） */
+function selectTransferTab(next: TransferTab): void {
+  if (next === 'serials') {
+    selectSerialsTab()
+  } else {
+    selectDirection(next)
+  }
 }
 
 function selectCustType(next: 0 | 1): void {
@@ -748,32 +765,14 @@ onBeforeUnmount(() => {
         </p>
         <div class="dialog-field">
           <span :id="fieldId('action-label')" class="dialog-field__label">操作类型</span>
-          <div
+          <SegmentedControl
+            :model-value="activeTab"
+            :options="TRANSFER_TAB_OPTIONS"
+            :labelledby="fieldId('action-label')"
+            :disabled="pending"
             class="td-transfer__types"
-            role="group"
-            :aria-labelledby="fieldId('action-label')"
-          >
-            <button
-              v-for="option in DIRECTION_OPTIONS"
-              :key="option.value"
-              type="button"
-              class="ds-btn ds-btn--sm"
-              :class="activeTab === option.value ? 'ds-btn--primary' : 'ds-btn--secondary'"
-              :aria-pressed="activeTab === option.value"
-              :disabled="pending"
-              :data-test="`td-transfer-direction-${option.value}`"
-              @click="selectDirection(option.value)"
-            >{{ option.label }}</button>
-            <button
-              type="button"
-              class="ds-btn ds-btn--sm"
-              :class="activeTab === 'serials' ? 'ds-btn--primary' : 'ds-btn--secondary'"
-              :aria-pressed="activeTab === 'serials'"
-              :disabled="pending"
-              data-test="td-transfer-tab-serials"
-              @click="selectSerialsTab"
-            >当日流水</button>
-          </div>
+            @update:model-value="selectTransferTab"
+          />
         </div>
         <TdTransferSerialTab
           v-if="activeTab === 'serials'"
@@ -869,23 +868,14 @@ onBeforeUnmount(() => {
         </div>
         <div class="dialog-field">
           <span :id="fieldId('cust-type-label')" class="dialog-field__label">客户类型</span>
-          <div
+          <SegmentedControl
+            :model-value="custType"
+            :options="CUST_TYPE_OPTIONS"
+            :labelledby="fieldId('cust-type-label')"
+            :disabled="pending"
             class="td-transfer__types"
-            role="group"
-            :aria-labelledby="fieldId('cust-type-label')"
-          >
-            <button
-              v-for="option in CUST_TYPE_OPTIONS"
-              :key="option.value"
-              type="button"
-              class="ds-btn ds-btn--sm"
-              :class="custType === option.value ? 'ds-btn--primary' : 'ds-btn--secondary'"
-              :aria-pressed="custType === option.value"
-              :disabled="pending"
-              :data-test="`td-transfer-cust-type-${option.value}`"
-              @click="selectCustType(option.value)"
-            >{{ option.label }}</button>
-          </div>
+            @update:model-value="selectCustType"
+          />
         </div>
         <div class="td-transfer__bank-balance" data-test="td-bank-balance">
           <button

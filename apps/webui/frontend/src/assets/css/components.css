@@ -448,7 +448,6 @@ pre {
   .ds-btn--sm { min-height: 44px; height: auto; }
   .ds-btn--icon { min-width: 44px; }
   .ds-link-btn { min-height: 44px; min-width: 44px; }
-  .ds-tab { min-height: 44px; }
   .ds-menu__item,
   .ds-pagination__item { min-height: 44px; height: auto; }
 }
@@ -1051,13 +1050,38 @@ pre {
 
 /* ── Tabs ──────────────────────────────────────────────────── */
 /* ===== Tabs ===== */
+/* #1378：页签族共享原子（调用点只经 shared/Tabs.vue 使用 `.ds-tab`/`.ds-tab__count`；
+   hover 包 `@media (hover: hover)` 防触摸粘滞；coarse 44px 命中区见文件末尾 #1378 块）。 */
     .ds-tabs { display: flex; gap: var(--spacer-24); border-bottom: 1px solid var(--border-neutral-l1); }
     .ds-tab { display: inline-flex; align-items: center; padding: var(--spacer-12) 0; background: transparent; border: none; color: var(--text-tertiary); cursor: pointer; font: inherit; font-size: var(--body-base-font-size); line-height: var(--body-base-line-height); font-weight: var(--font-weight-medium); position: relative; }
-    .ds-tab:hover { color: var(--text-default); }
+    @media (hover: hover) {
+      .ds-tab:hover { color: var(--text-default); }
+    }
     .ds-tab.is-active { color: var(--text-default); }
     .ds-tab.is-active::after { content: ''; position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; background: var(--icon-default); }
+    .ds-tab:disabled { color: var(--text-disabled); cursor: not-allowed; }
+    .ds-tab.is-active:disabled::after { background: var(--border-neutral-l2); }
     .ds-tab__count,
     .ds-tab .ds-tag.num { margin-left: var(--spacer-6); min-width: 18px; height: 18px; padding: 0 var(--spacer-6); display: inline-grid; place-items: center; vertical-align: middle; border: none; border-radius: var(--radius-full); background: var(--bg-overlay-l2); color: var(--text-tertiary); font-family: var(--font-family-metric); font-size: var(--body-xs-font-size); line-height: var(--body-xs-line-height); font-weight: var(--body-xs-font-weight); font-variant-numeric: tabular-nums; }
+    /* #1378：分段控件（模式切换）共享原子。几何/排版复刻 `.ds-btn--sm` 的桌面密度
+       （24px 高 / 8px 圆角 / 0 10px 内边距），未选中 = secondary，选中 = 中性反色 ink
+       （`--bg-invert`，ADR 0062）；hover/active/禁用全走共享档位，调用点不重写外观。 */
+    .ds-segmented { display: inline-flex; align-items: center; gap: var(--spacer-4); }
+    .ds-segmented__item { display: inline-flex; align-items: center; justify-content: center; gap: var(--spacer-6); height: 24px; padding: 0 var(--spacer-8); border-radius: var(--radius-8); border: 1px solid transparent; background: var(--bg-overlay-l1); color: var(--text-default); border-color: var(--border-neutral-l1); cursor: pointer; user-select: none; white-space: nowrap; font-family: var(--body-base-strong-font-family); font-size: var(--body-sm-font-size); line-height: var(--body-base-strong-line-height); font-weight: var(--body-base-strong-font-weight); letter-spacing: var(--body-base-strong-letter-spacing); transition: background .12s ease, color .12s ease, border-color .12s ease, opacity .12s ease; }
+    .ds-segmented__item.is-active { background: var(--bg-invert); color: var(--bg-base-default); border-color: var(--bg-invert); }
+    @media (hover: hover) {
+      .ds-segmented__item:hover { background: var(--bg-overlay-l2); border-color: var(--border-neutral-l2); }
+      .ds-segmented__item.is-active:hover { background: var(--bg-invert-hover); border-color: var(--bg-invert-hover); }
+    }
+    .ds-segmented__item:active { background: var(--bg-overlay-l3); border-color: var(--border-neutral-l3); }
+    .ds-segmented__item.is-active:active { background: var(--bg-invert-active); border-color: var(--bg-invert-active); }
+    .ds-segmented__item:disabled { color: var(--text-disabled); cursor: not-allowed; opacity: .7; }
+    .ds-segmented__item.is-active:disabled { background: var(--bg-invert-disabled); color: var(--text-oninvert-disabled); border-color: transparent; cursor: not-allowed; opacity: 1; }
+    /* 禁用态 hover 抑制（参照 `.ds-btn--danger-subtle[disabled]:hover`）：触摸/悬停不回弹到可用底色 */
+    @media (hover: hover) {
+      .ds-segmented__item:disabled:hover { background: var(--bg-overlay-l1); border-color: var(--border-neutral-l1); color: var(--text-disabled); }
+      .ds-segmented__item.is-active:disabled:hover { background: var(--bg-invert-disabled); border-color: transparent; color: var(--text-oninvert-disabled); }
+    }
 
 /* ── Tag ───────────────────────────────────────────────────── */
 /* ===== Tag / Badge ===== */
@@ -1157,4 +1181,13 @@ pre {
     background-position: center;
     background-size: 100% 4px;
   }
+}
+
+/* ═══ #1378 控件族（页签/分段控件）coarse 44px 命中区 ═══
+   同样必须位于文件末尾（基础规则之后）：旧 P5-T3 块里的 `.ds-tab` 已被删除，
+   此处补回并让同特异性规则按源序胜出。`.ds-segmented__item` 桌面 24px 高，
+   coarse 下抬高最小高度并放开固定高度（`height: auto`），不改变桌面密度。 */
+@media (pointer: coarse) {
+  .ds-tab { min-height: 44px; }
+  .ds-segmented__item { min-height: 44px; height: auto; }
 }
