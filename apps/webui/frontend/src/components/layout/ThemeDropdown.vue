@@ -44,7 +44,7 @@ onUnmounted(() => {
 <template>
   <div class="filter-dropdown theme-dropdown">
     <button type="button"
-      class="topbar__theme"
+      class="topbar__theme ds-btn ds-btn--icon ds-btn--ghost"
       :aria-label="'切换主题'"
       aria-haspopup="true"
       :aria-expanded="menuOpen"

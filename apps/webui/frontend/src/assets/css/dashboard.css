@@ -473,16 +473,6 @@
   color: var(--text-tertiary);
 }
 
-.dashboard-pos-filter__all {
-  border: none;
-  background: transparent;
-  padding: 0;
-  color: var(--text-brand);
-  font: inherit;
-  font-size: var(--body-xs-font-size);
-  cursor: pointer;
-}
-
 .dashboard-pos-filter__list {
   display: flex;
   flex-direction: column;
@@ -827,12 +817,8 @@
 
 /* 消息面板头的「n分钟前」切换按钮（原内联清掉 button UA 样式 + 三级文字色） */
 .dashboard-panel__link-btn {
-  border: none;
-  background: transparent;
-  cursor: pointer;
-  color: var(--text-tertiary);
+  /* #1375：外观/悬停由共享 .ds-link-btn 提供，本地类只保留既有几何（内边距与行高）。 */
   padding: 0 var(--spacer-4);
-  font-size: var(--body-xs-font-size);
   line-height: var(--code-editor-line-height);
 }
 

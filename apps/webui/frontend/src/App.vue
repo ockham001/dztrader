@@ -109,7 +109,7 @@ onUnmounted(() => {
     <span class="default-password-banner__msg">
       {{ auth.defaultPasswordWarning }}
     </span>
-    <button type="button" class="default-password-banner__action" @click="ackDefaultPassword">
+    <button type="button" class="default-password-banner__action ds-btn ds-btn--warning ds-btn--sm" @click="ackDefaultPassword">
       我知道了
     </button>
   </div>
@@ -167,20 +167,12 @@ onUnmounted(() => {
   word-break: break-word;
 }
 
+/* #1375：视觉（底色/边框/悬停/文字色/字号）由共享 `.ds-btn ds-btn--warning ds-btn--sm` 提供，
+   本地类只保留既有几何覆盖（auto 高度 + 4px 圆角，不改桌面尺寸）。 */
 .default-password-banner__action {
   flex-shrink: 0;
+  height: auto;
   padding: var(--spacer-4) var(--spacer-12);
-  border: 1px solid var(--status-warning-default);
-  background: var(--status-warning-default);
-  color: var(--text-inverse);
   border-radius: var(--radius-4);
-  font-size: var(--body-sm-font-size);
-  cursor: pointer;
-  transition: background 120ms ease, border-color 120ms ease;
-}
-
-.default-password-banner__action:hover {
-  background: var(--status-warning-hover);
-  border-color: var(--status-warning-hover);
 }
 </style>

@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import postcss from 'postcss'
 import Topbar from '../Topbar.vue'
+import ThemeDropdown from '../ThemeDropdown.vue'
 import { sysmonApi } from '@/api/sysmon'
 import { useProcessStore } from '@/stores/process'
 import { useSysmonStore } from '@/stores/sysmon'
@@ -1264,5 +1265,39 @@ describe('Topbar 消息中心抽屉的浮层层级（#530 B1）', () => {
     expect(drawerAt).toBeGreaterThan(teleportAt)
     // Teleport 必须覆盖 NotifyDrawer（结束标签在抽屉之后）
     expect(TOPBAR_SOURCE.indexOf('</Teleport>', drawerAt)).toBeGreaterThan(drawerAt)
+  })
+})
+
+// #1375：壳层图标按钮（汉堡 / 消息中心 / 主题）收敛到共享 `.ds-btn` 图标族，
+// 本地类名保留为几何/定位钩子（`topbar__hamburger` 的断点显隐、`topbar__notify` 的 badge 定位）。
+describe('Topbar 壳层图标按钮走共享 .ds-btn 图标族（#1375）', () => {
+  beforeEach(() => {
+    vi.mocked(sysmonApi.getSnapshot).mockResolvedValue(makeSysmonSnapshot({ clock: SYSMON_CLOCK_LIVE }))
+  })
+
+  it('汉堡 / 消息中心按钮含 ds-btn--icon，保留本地类与 aria-label', async () => {
+    const wrapper = await mountTopbar()
+    const hamburger = wrapper.find('.topbar__hamburger')
+    expect(hamburger.classes()).toEqual(
+      expect.arrayContaining(['ds-btn', 'ds-btn--icon', 'ds-btn--lg', 'ds-btn--ghost']),
+    )
+    expect(hamburger.attributes('aria-label')).toBe('打开导航菜单')
+
+    const notify = wrapper.find('[data-test="topbar-notify"]')
+    expect(notify.classes()).toEqual(
+      expect.arrayContaining(['topbar__notify', 'ds-btn', 'ds-btn--icon', 'ds-btn--ghost']),
+    )
+    expect(notify.attributes('aria-label')).toBe('消息中心')
+  })
+
+  it('主题切换按钮含 ds-btn--icon，保留本地类 / aria-label / title', () => {
+    const wrapper = mount(ThemeDropdown)
+    const theme = wrapper.find('.topbar__theme')
+    expect(theme.classes()).toEqual(
+      expect.arrayContaining(['ds-btn', 'ds-btn--icon', 'ds-btn--ghost']),
+    )
+    expect(theme.attributes('aria-label')).toBe('切换主题')
+    expect(theme.attributes('title')).toBe('切换主题')
+    wrapper.unmount()
   })
 })

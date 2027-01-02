@@ -225,7 +225,7 @@ function openAbout(): void {
       <!-- User menu button -->
       <button type="button"
         ref="userSectionBtnRef"
-        class="user-section-btn"
+        class="user-section-btn ds-btn ds-btn--ghost"
         aria-haspopup="menu"
         :aria-expanded="userDropdownOpen"
         @click.stop="toggleUserDropdown"
@@ -286,7 +286,7 @@ function openAbout(): void {
            「打开下单板 / 关闭下单板」之间翻转表达，再加一个悬空的 expanded 只是冗余状态。
            仅 admin 渲染（普通用户看不到下单入口，#549 user story 41）。 -->
       <button v-if="isAdmin" type="button"
-        class="floating-entry-btn"
+        class="floating-entry-btn ds-btn ds-btn--ghost"
         :aria-label="ticketOpen ? '关闭下单板' : '打开下单板'"
         data-test="sidebar-order-ticket-entry"
         @click="ticket.toggle()"
@@ -304,7 +304,7 @@ function openAbout(): void {
 
       <!-- About button -->
       <button type="button"
-        class="about-btn"
+        class="about-btn ds-btn ds-btn--ghost"
         @click="openAbout"
       >
         <span
@@ -532,22 +532,20 @@ function openAbout(): void {
   border-top: 1px solid var(--border-neutral-l1);
 }
 
-/* 用户区按钮：折叠态与 <md 的 layout.css 规则非 !important，原先被内联压住，继续压住 */
+/* 用户区按钮：#1375 起视觉（透明底/文字色/悬停）由共享 `.ds-btn ds-btn--ghost` 提供，
+   这里只保留几何/排版钩子（折叠态与 <md 的 layout.css 规则非 !important，原先被内联压住，
+   继续用 `.sidebar-panel` 祖先压住）。`font: inherit` 有意压回共享按钮排版以守既有字号。 */
 .sidebar-panel .user-section-btn {
   display: flex;
   align-items: center;
   gap: var(--spacer-8);
   width: 100%;
   min-height: 36px;
+  height: auto;
   padding: var(--spacer-6) var(--spacer-8);
-  border-radius: var(--radius-8);
-  background: transparent;
-  border: none;
-  color: var(--text-default);
-  cursor: pointer;
+  border: 0;
   font: inherit;
   text-align: left;
-  transition: background-color 120ms cubic-bezier(.2,0,0,1);
 }
 
 .sidebar-avatar {
@@ -598,11 +596,12 @@ function openAbout(): void {
   height: var(--icon-size-16);
 }
 
-/* 浮窗入口（#552）：与「关于」同形态（同一列底部常驻按钮），所以样式成组声明而不是
-   复制一份——两份逐行相同的声明必然漂移。`.about-btn` 的选择器保留原名（既有引用与
+/* 浮窗入口（#552）：与「关于」同形态（同一列底部常驻按钮），所以几何/排版声明成组写而
+   不是复制一份——两份逐行相同的声明必然漂移。视觉（透明底/文字色/悬停）自 #1375 起由
+   共享 `.ds-btn ds-btn--ghost` 提供。`.about-btn` 的选择器保留原名（既有引用与
    layout.css 的折叠态规则都按它写），本组只是把它与 `.floating-entry-btn` 并列。
    折叠态（.sidebar-collapsed）与 <md 的 layout.css 规则非 !important，故这里继续用
-   `.sidebar-panel` 祖先提高特异性压住它们。 */
+   `.sidebar-panel` 祖先提高特异性压住它们；`font: inherit` 有意压回共享按钮排版以守既有字号。 */
 .sidebar-panel .about-btn,
 .sidebar-panel .floating-entry-btn {
   display: flex;
@@ -610,15 +609,11 @@ function openAbout(): void {
   gap: var(--spacer-8);
   width: 100%;
   min-height: 36px;
+  height: auto;
   padding: var(--spacer-6) var(--spacer-8);
-  border-radius: var(--radius-8);
-  background: transparent;
-  border: none;
-  color: var(--text-default);
-  cursor: pointer;
+  border: 0;
   font: inherit;
   text-align: left;
-  transition: background-color 120ms cubic-bezier(.2,0,0,1);
 }
 
 .sidebar-panel .about-btn .icon,

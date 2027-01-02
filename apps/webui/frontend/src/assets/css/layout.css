@@ -333,13 +333,6 @@ body {
   color: color-mix(in srgb, var(--icon-default) 60%, var(--icon-tertiary)) !important;
 }
 
-/* User section hover */
-.user-section-btn:hover,
-.settings-btn:hover,
-.about-btn:hover {
-  background: var(--bg-overlay-l1);
-}
-
 /* ===== Unified Topbar — always visible on all screen sizes ===== */
 .topbar {
   display: flex;
@@ -439,7 +432,9 @@ body {
   cursor: pointer;
   border-radius: var(--radius-4);
 }
-.topbar__resource--svc:hover .res-label { color: var(--text-default); }
+@media (hover: hover) {
+  .topbar__resource--svc:hover .res-label { color: var(--text-default); }
+}
 /* 徽章在 `.topbar__resources`（overflow:hidden）里，外环会被裁成开口框；与顶栏两枚图标
    按钮同因：内缩到按钮内侧。背景 transparent，环压在顶栏底色上，无对比度代价。
    与 `.topbar__notify` / `.topbar__theme` 同属顶栏的刻意内缩例外，focusRing.spec.ts 逐条 pin 住。 */
@@ -533,21 +528,14 @@ body {
 
 /* Theme button */
 .topbar__theme {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px; height: 28px;
-  border: none;
-  background: transparent;
-  border-radius: var(--radius-8);
-  cursor: pointer;
-  color: var(--icon-default);
+  /* #1375：尺寸/配色/悬停/按下由共享 .ds-btn--icon + .ds-btn--ghost 提供，
+     本地类只保留布局收缩与下方既有的内缩焦点环例外。 */
   flex-shrink: 0;
 }
-.topbar__theme:active { background: var(--bg-overlay-l2); }
 
 /* #332：与 `.topbar__notify` 同因（贴视口顶，外环上半圈被 overflow 切掉）；
-   该按钮的样式定义在这里（非 scoped），故内缩规则也放这里。
+   按钮在 ThemeDropdown.vue（#1375 起视觉走共享 .ds-btn--icon），本地类只留布局收缩，
+   故内缩规则仍放在这里的非 scoped 版本中。
    内缩无对比度代价：背景 transparent，环压在顶栏底色上（浅 18.90:1 / 深 17.45:1）。
    与 `.topbar__notify` / 服务徽章同属顶栏的刻意内缩例外，focusRing.spec.ts 逐条 pin 住。 */
 .topbar__theme:focus-visible {
@@ -559,8 +547,8 @@ body {
    给 390 宽下的三枚指标徽章 + 右侧控件留出空间（徽章本身不折叠、不隐藏） */
 @media (max-width: 767.98px) {
   .topbar { padding: 0 var(--spacer-10); }
-  .topbar__hamburger { display: inline-flex; align-items: center; justify-content: center; width:32px; height:32px; border:none; background:transparent; border-radius:var(--radius-8); cursor:pointer; color:var(--icon-default); }
-  .topbar__hamburger:active { background: var(--bg-overlay-l2); }
+  /* #1375：抽屉按钮的 <md 显隐由本规则控制；尺寸/配色/悬停由共享 .ds-btn--lg.ds-btn--icon.ds-btn--ghost 提供。 */
+  .topbar__hamburger { display: inline-flex; }
   .topbar__title { display: inline; }
   .topbar__left,
   .topbar__resources { gap: var(--spacer-8); }

@@ -144,7 +144,7 @@ function togglePassword(): void {
               />
               <button
                 type="button"
-                class="login-password-toggle"
+                class="ds-btn ds-btn--sm ds-btn--icon ds-btn--ghost"
                 aria-label="显示密码"
                 @click="togglePassword"
               >
@@ -167,10 +167,10 @@ function togglePassword(): void {
             class="ds-btn ds-btn--brand ds-btn--lg login-submit"
             :disabled="auth.loading"
           >
-            <span v-if="auth.loading" class="login-submit__loading">
-              <span class="login-submit__spinner"></span>
+            <template v-if="auth.loading">
+              <span class="ds-btn__spinner"></span>
               登录中...
-            </span>
+            </template>
             <span v-else>登录</span>
           </button>
 
@@ -183,15 +183,9 @@ function togglePassword(): void {
   </main>
 </template>
 
-<style>
-@keyframes spin {
-  to { transform: rotate(360deg); }
-}
-</style>
-
 <style scoped>
 /* #346：模板里静态的 :style 声明归位到本组件的 scoped 样式；值逐字搬运，未做任何视觉调整。
-   @keyframes spin 仍留在上面的非 scoped 块（原本就全局，不随本风格改动）。 */
+   #1375：登录按钮加载态改用共享 `.ds-btn__spinner`，本地 @keyframes spin 与非 scoped 块已删除。 */
 .login-theme-corner {
   position: fixed;
   top: var(--spacer-16);
@@ -261,21 +255,6 @@ function togglePassword(): void {
   font-weight: var(--font-weight-medium);
 }
 
-.login-password-toggle {
-  background: transparent;
-  border: none;
-  padding: 0;
-  width: 24px;
-  height: 24px;
-  min-width: 24px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  border-radius: var(--radius-8);
-  color: var(--icon-tertiary);
-}
-
 /* 底色/文字色随 errorType 变化，属逐实例动态值，仍由模板内联三元决定，这里只放静态部分。 */
 .login-error {
   padding: var(--spacer-8) var(--spacer-12);
@@ -298,22 +277,6 @@ function togglePassword(): void {
   width: 100%;
   height: 38px;
   margin-top: var(--spacer-8);
-}
-
-.login-submit__loading {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--spacer-6);
-}
-
-.login-submit__spinner {
-  width: 14px;
-  height: 14px;
-  border: 2px solid currentColor;
-  border-top-color: transparent;
-  border-radius: 50%;
-  display: inline-block;
-  animation: spin 0.6s linear infinite;
 }
 
 .login-footer {

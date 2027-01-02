@@ -201,7 +201,9 @@ pre {
     .ds-notif__actions { display: inline-flex; align-items: center; gap: var(--spacer-8); margin-top: var(--spacer-8); }
     .ds-notif__close { flex-shrink: 0; width: 24px; height: 24px; display: inline-flex; align-items: center; justify-content: center; background: transparent; border: none; cursor: pointer; color: var(--icon-secondary); border-radius: var(--radius-8); }
     .ds-notif__close .icon { width: 14px; height: 14px; }
-    .ds-notif__close:hover { background: var(--bg-overlay-l2); color: var(--icon-default); }
+    @media (hover: hover) {
+      .ds-notif__close:hover { background: var(--bg-overlay-l2); color: var(--icon-default); }
+    }
     .ds-notif--simple { align-items: center; }
     .ds-notif--error { background: var(--status-error-surface-l1); border-color: var(--status-error-surface-l2); }
     .ds-notif--error .ds-notif__icon { color: var(--status-error-default); }
@@ -305,41 +307,62 @@ pre {
     .ds-btn--md { height: 28px; padding: 0 var(--spacer-12); border-radius: var(--radius-8); }
     .ds-btn--lg { height: 32px; padding: 0 var(--spacer-16); border-radius: var(--radius-8); font-size: var(--body-base-font-size); }
     .ds-btn--primary { background: var(--bg-invert); color: var(--bg-base-default); border-color: var(--bg-invert); }
-    .ds-btn--primary:hover { background: var(--bg-invert-hover); border-color: var(--bg-invert-hover); }
+    @media (hover: hover) {
+      .ds-btn--primary:hover { background: var(--bg-invert-hover); border-color: var(--bg-invert-hover); }
+    }
     .ds-btn--primary:active { background: var(--bg-invert-active); border-color: var(--bg-invert-active); }
     /* #349：反色禁用底不能用通用 --text-disabled（深色段两者同值 1.00:1，文字消失）。
        浅色 3.34:1 / 深色 3.48:1。 */
     .ds-btn--primary[disabled] { background: var(--bg-invert-disabled); color: var(--text-oninvert-disabled); border-color: transparent; cursor: not-allowed; }
     .ds-btn--secondary { background: var(--bg-overlay-l1); color: var(--text-default); border-color: var(--border-neutral-l1); }
-    .ds-btn--secondary:hover { background: var(--bg-overlay-l2); border-color: var(--border-neutral-l2); }
+    @media (hover: hover) {
+      .ds-btn--secondary:hover { background: var(--bg-overlay-l2); border-color: var(--border-neutral-l2); }
+    }
     .ds-btn--secondary:active { background: var(--bg-overlay-l3); border-color: var(--border-neutral-l3); }
     .ds-btn--secondary[disabled] { color: var(--text-disabled); cursor: not-allowed; opacity: .7; }
     .ds-btn--tertiary,
     .ds-btn--ghost { background: transparent; color: var(--text-default); border-color: transparent; }
-    .ds-btn--tertiary:hover,
-    .ds-btn--ghost:hover { background: var(--bg-overlay-l2); color: var(--text-default-hover); }
+    @media (hover: hover) {
+      .ds-btn--tertiary:hover,
+      .ds-btn--ghost:hover { background: var(--bg-overlay-l2); color: var(--text-default-hover); }
+    }
     .ds-btn--tertiary:active,
     .ds-btn--ghost:active { background: var(--bg-overlay-l3); }
     .ds-btn--tertiary[disabled],
     .ds-btn--ghost[disabled] { color: var(--text-disabled); cursor: not-allowed; }
     .ds-btn--danger,
     .ds-btn--danger-strong { background: var(--status-error-default); color: var(--text-onaccent); border-color: var(--status-error-default); }
-    .ds-btn--danger:hover,
-    .ds-btn--danger-strong:hover { background: var(--status-error-hover); border-color: var(--status-error-hover); }
+    @media (hover: hover) {
+      .ds-btn--danger:hover,
+      .ds-btn--danger-strong:hover { background: var(--status-error-hover); border-color: var(--status-error-hover); }
+    }
     .ds-btn--danger:active,
     .ds-btn--danger-strong:active { background: var(--status-error-active); border-color: var(--status-error-active); }
     .ds-btn--danger-subtle { background: var(--status-error-surface-l1); color: var(--status-error-default); border-color: var(--status-error-surface-l2); }
-    .ds-btn--danger-subtle:hover { background: var(--status-error-surface-l2); color: var(--status-error-default); }
+    @media (hover: hover) {
+      .ds-btn--danger-subtle:hover { background: var(--status-error-surface-l2); color: var(--status-error-default); }
+    }
     .ds-btn--danger-subtle:active { background: var(--status-error-surface-l3); }
     /* #849：危险次级变体此前**没有**禁用态规则——被 disabled 的按钮仍是 pointer 光标 + error 色系，
        看起来能点。禁用态一律用中性 token 降级（外观不再像「可执行的危险动作」），悬停也不回弹 error 底。 */
     .ds-btn--danger-subtle[disabled] { background: var(--bg-base-secondary); color: var(--text-disabled); border-color: var(--border-neutral-l1); cursor: not-allowed; }
-    .ds-btn--danger-subtle[disabled]:hover { background: var(--bg-base-secondary); color: var(--text-disabled); border-color: var(--border-neutral-l1); }
+    @media (hover: hover) {
+      .ds-btn--danger-subtle[disabled]:hover { background: var(--bg-base-secondary); color: var(--text-disabled); border-color: var(--border-neutral-l1); }
+    }
     .ds-btn--warning { background: var(--status-warning-default); color: var(--text-onaccent); border-color: var(--status-warning-default); }
-    .ds-btn--warning:hover { background: var(--status-warning-hover); border-color: var(--status-warning-hover); }
+    @media (hover: hover) {
+      .ds-btn--warning:hover { background: var(--status-warning-hover); border-color: var(--status-warning-hover); }
+    }
     .ds-btn--warning:active { background: var(--status-warning-active); border-color: var(--status-warning-active); }
+    /* #1375：危险/警告实心变体与 danger-subtle 同口径降级为中性禁用态（此前缺失，禁用按钮仍带
+       状态色、看起来可点）。悬停规则在源序上更早且同样只有类+伪类优先级，本规则胜出。 */
+    .ds-btn--danger[disabled],
+    .ds-btn--danger-strong[disabled],
+    .ds-btn--warning[disabled] { background: var(--bg-base-secondary); color: var(--text-disabled); border-color: var(--border-neutral-l1); cursor: not-allowed; }
     .ds-btn--brand { background: var(--bg-brand); color: var(--text-onbrand); border-color: var(--bg-brand); }
-    .ds-btn--brand:hover { background: var(--bg-brand-hover); border-color: var(--bg-brand-hover); }
+    @media (hover: hover) {
+      .ds-btn--brand:hover { background: var(--bg-brand-hover); border-color: var(--bg-brand-hover); }
+    }
     .ds-btn--brand:active { background: var(--bg-brand-active); border-color: var(--bg-brand-active); }
     .ds-btn--brand[disabled] { background: var(--bg-brand-disabled); border-color: transparent; color: var(--text-onbrand); cursor: not-allowed; }
     .ds-btn--icon { width: 28px; padding: 0; justify-content: center; }
@@ -347,9 +370,11 @@ pre {
     .ds-btn--icon.ds-btn--lg { width: 32px; }
     /* 行内删除图标按钮（垃圾桶）：透明底, hover 浮现 error 底; 全 token。仅定义颜色, 须与 ds-btn--icon(+ds-btn--sm) 复合使用以获尺寸 */
     .ds-btn--danger-icon { background: transparent; color: var(--status-error-default); border-color: transparent; }
-    .ds-btn--danger-icon:hover { background: var(--status-error-surface-l1); color: var(--status-error-default); }
+    @media (hover: hover) {
+      .ds-btn--danger-icon:hover { background: var(--status-error-surface-l1); color: var(--status-error-default); }
+    }
     .ds-btn--danger-icon:active { background: var(--status-error-surface-l2); }
-    .ds-btn--danger-icon[disabled] { color: var(--text-disabled); cursor: default; }
+    .ds-btn--danger-icon[disabled] { color: var(--text-disabled); cursor: not-allowed; }
     .ds-btn-group { display: inline-flex; }
     .ds-btn-group > .ds-btn { border-radius: var(--radius-0); margin-left: calc(-1 * var(--border-width-default)); }
     .ds-btn-group > .ds-btn:first-child { border-top-left-radius: var(--radius-8); border-bottom-left-radius: var(--radius-8); margin-left: 0; }
@@ -378,8 +403,6 @@ pre {
     .ds-dialog--form { max-width: min(560px, calc(100vw - 32px)); }
     .ds-dialog__head { padding: var(--spacer-16) var(--spacer-20); display: flex; align-items: center; justify-content: space-between; border-bottom: 0; flex-shrink: 0; }
     .ds-dialog__title { font-size: var(--heading-sm-font-size); line-height: var(--heading-sm-line-height); font-weight: var(--heading-sm-font-weight); color: var(--text-default); }
-    .ds-dialog__close { width: 32px; height: 32px; display: inline-flex; align-items: center; justify-content: center; background: transparent; border: none; color: var(--icon-secondary); cursor: pointer; border-radius: var(--radius-8); }
-    .ds-dialog__close:hover { background: var(--bg-overlay-l2); color: var(--icon-default); }
     .ds-dialog__body { padding: var(--spacer-16) var(--spacer-20); color: var(--text-secondary); font-size: var(--body-base-font-size); line-height: var(--body-base-line-height); overflow-y: auto; flex: 1; min-height: 0; }
     .ds-dialog__foot { padding: var(--spacer-12) var(--spacer-20); display: flex; justify-content: flex-end; gap: var(--spacer-8); border-top: 0; flex-shrink: 0; }
     .ds-drawer { background: var(--bg-base-default); border: 1px solid var(--border-neutral-l1); border-radius: var(--radius-12); width: 100%; max-width: min(360px, calc(100vw - 32px)); max-height: calc(100vh - 48px); max-height: calc(100dvh - 48px); padding-top: env(safe-area-inset-top, 0); padding-bottom: env(safe-area-inset-bottom, 0); display: flex; flex-direction: column; box-shadow: 0 24px 64px color-mix(in srgb, var(--text-default) 14%, transparent), 0 4px 16px color-mix(in srgb, var(--text-default) 8%, transparent); }
@@ -392,8 +415,16 @@ pre {
     .dialog-field > .ds-input,
     .dialog-field > .ds-select-wrap,
     .dialog-field > .ds-textarea { flex: 1; min-width: 0; }
+    /* #1375：文本链接按钮共享原子（消息/通知展开、全部已读、筛选全选等文字动作）。
+       --status 用于 primary 色文字链接（原消息展开按钮），--strong 用于强调墨色文字动作。 */
     .ds-link-btn { background: transparent; border: none; color: var(--text-tertiary); font-size: var(--body-xs-font-size); cursor: pointer; padding: 0; }
-    .ds-link-btn:hover { color: var(--text-default); }
+    .ds-link-btn--status { color: var(--status-primary-default); }
+    .ds-link-btn--strong { color: var(--text-default); }
+    @media (hover: hover) {
+      .ds-link-btn:hover { color: var(--text-default); }
+      .ds-link-btn--status:hover { color: var(--status-primary-default); text-decoration: underline; }
+      .ds-link-btn--strong:hover { color: var(--text-default-hover); }
+    }
     .dialog-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--spacer-12); }
     .dialog-form .ds-input,
     .dialog-form .ds-select,
@@ -415,6 +446,7 @@ pre {
   .ds-btn,
   .ds-btn--sm { min-height: 44px; height: auto; }
   .ds-btn--icon { min-width: 44px; }
+  .ds-link-btn { min-height: 44px; min-width: 44px; }
   .ds-tab { min-height: 44px; }
   .ds-menu__item,
   .ds-dropdown__item,
@@ -569,11 +601,6 @@ pre {
     /* ===== Button loading state ===== */
     .ds-btn--loading { pointer-events: none; opacity: .75; }
     .ds-btn--loading .ds-btn__icon-spin { display: inline-flex !important; animation: ds-btn-spin .6s linear infinite; }
-    @keyframes ds-btn-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
-
-    /* ===== Danger subtle button (for logout) ===== */
-    .ds-btn--danger-subtle { background: var(--status-error-surface-l1); color: var(--status-error-default); border: 1px solid var(--status-error-surface-l2); }
-    .ds-btn--danger-subtle:hover { background: var(--status-error-surface-l2); color: var(--status-error-default); }
 
     .icon-img { display: inline-block; width: 16px; height: 16px; flex: 0 0 16px; object-fit: contain; vertical-align: middle; }
     .icon-img--12 { width: 12px; height: 12px; flex-basis: 12px; }
@@ -747,10 +774,14 @@ pre {
     .tag-field { display: flex; align-items: center; flex-wrap: wrap; gap: var(--spacer-6); min-height: 32px; padding: var(--spacer-4) var(--spacer-8); border: 1px solid var(--border-neutral-l1); border-radius: var(--radius-8); background: var(--bg-base-default); }
     .tag-field:focus-within { border-color: var(--border-contrast); }
     .tag-remove { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; padding: 0; border: 0; background: transparent; color: var(--icon-tertiary); cursor: pointer; border-radius: var(--radius-4); }
-    .tag-remove:hover { background: var(--bg-overlay-l2); color: var(--icon-default); }
+    @media (hover: hover) {
+      .tag-remove:hover { background: var(--bg-overlay-l2); color: var(--icon-default); }
+    }
     .stepper { display: inline-flex; align-items: center; width: fit-content; border: 1px solid var(--border-neutral-l1); border-radius: var(--radius-8); overflow: hidden; background: var(--bg-base-default); }
     .stepper button { display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; border: 0; background: transparent; color: var(--icon-secondary); cursor: pointer; }
-    .stepper button:hover { background: var(--bg-overlay-l2); color: var(--icon-default); }
+    @media (hover: hover) {
+      .stepper button:hover { background: var(--bg-overlay-l2); color: var(--icon-default); }
+    }
     .stepper input { width: 48px; height: 32px; padding: 0; border: 0; border-left: 1px solid var(--border-neutral-l1); border-right: 1px solid var(--border-neutral-l1); background: transparent; color: var(--text-default); text-align: center; font: inherit; line-height: var(--body-base-line-height); appearance: textfield; -moz-appearance: textfield; }
     .stepper input::-webkit-outer-spin-button,
     .stepper input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
@@ -774,7 +805,9 @@ pre {
 /* ===== Pagination ===== */
     .ds-pagination { display: inline-flex; gap: var(--spacer-4); }
     .ds-pagination__item { min-width: 32px; height: 32px; padding: 0 var(--spacer-8); display: inline-flex; align-items: center; justify-content: center; background: transparent; color: var(--text-secondary); border: 1px solid var(--border-neutral-l1); border-radius: var(--radius-8); font: inherit; font-size: var(--body-base-font-size); cursor: pointer; }
-    .ds-pagination__item:hover { background: var(--bg-overlay-l2); color: var(--text-default); }
+    @media (hover: hover) {
+      .ds-pagination__item:hover { background: var(--bg-overlay-l2); color: var(--text-default); }
+    }
     .ds-pagination__item.is-active { background: var(--bg-overlay-l3); color: var(--text-default); border-color: var(--border-neutral-l2); }
     .ds-pagination__item[disabled] { opacity: .4; cursor: not-allowed; }
     .ds-pagination__range { color: var(--text-tertiary); font-family: var(--body-sm-font-family); font-size: var(--body-sm-font-size); line-height: var(--body-sm-line-height); font-weight: var(--body-sm-font-weight); letter-spacing: var(--body-sm-letter-spacing); }
@@ -981,11 +1014,13 @@ pre {
     .ds-sort-header { position: relative; display: block; width: 100%; min-width: 0; margin: 0; padding: 0 var(--spacer-10) 0 0; border: 0; background: transparent; color: inherit; font: inherit; letter-spacing: inherit; text-transform: inherit; text-align: inherit; white-space: nowrap; cursor: pointer; }
     .ds-sort-header__label { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .ds-sort-header__indicator { position: absolute; top: 50%; right: 0; transform: translateY(-50%); font-size: var(--font-size-10); line-height: 1; color: var(--text-secondary); }
-    .ds-sort-header:hover,
     .ds-sort-header:focus-visible { color: var(--text-default); }
     .ds-sort-header--active,
-    .ds-sort-header--active:hover,
     .ds-sort-header--active:focus-visible { color: var(--text-default); }
+    @media (hover: hover) {
+      .ds-sort-header:hover { color: var(--text-default); }
+      .ds-sort-header--active:hover { color: var(--text-default); }
+    }
     .ds-sort-header--active .ds-sort-header__indicator { color: var(--text-default); }
 
 /* ── Tabs ──────────────────────────────────────────────────── */

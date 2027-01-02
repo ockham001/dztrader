@@ -1745,8 +1745,11 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 
-.strategy-file-workspace__shortcut:hover {
-  border-color: var(--border-neutral-l2);
+/* #1375：hover 仅细指针设备生效，防触摸粘滞 */
+@media (hover: hover) {
+  .strategy-file-workspace__shortcut:hover {
+    border-color: var(--border-neutral-l2);
+  }
 }
 
 .strategy-file-workspace__shortcut:focus-visible {
@@ -1848,8 +1851,11 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 
-.strategy-file-tree__entry:hover {
-  background: var(--bg-overlay-l2);
+/* #1375：hover 仅细指针设备生效，防触摸粘滞 */
+@media (hover: hover) {
+  .strategy-file-tree__entry:hover {
+    background: var(--bg-overlay-l2);
+  }
 }
 
 .strategy-file-tree__entry:focus-visible {
@@ -2114,9 +2120,12 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 
-.strategy-file-tree__op:hover {
-  border-color: var(--border-neutral-l2);
-  color: var(--text-default);
+/* #1375：hover 仅细指针设备生效，防触摸粘滞 */
+@media (hover: hover) {
+  .strategy-file-tree__op:hover {
+    border-color: var(--border-neutral-l2);
+    color: var(--text-default);
+  }
 }
 
 .strategy-file-tree__op:focus-visible,

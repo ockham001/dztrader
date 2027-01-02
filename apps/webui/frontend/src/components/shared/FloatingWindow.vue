@@ -701,7 +701,7 @@ const rootClass = computed(() => [
              否则点「关闭」会先被当成拖动起点、松手才触发 click，手感像卡住。 -->
         <button
           type="button"
-          class="ds-floating-window__btn"
+          class="ds-btn ds-btn--icon ds-btn--ghost ds-floating-window__btn"
           :aria-label="resizeEnabled ? '重置浮窗位置与尺寸' : '重置浮窗位置'"
           :title="resizeEnabled ? '重置位置与尺寸' : '重置位置'"
           data-no-drag
@@ -713,7 +713,7 @@ const rootClass = computed(() => [
         <button
           v-if="maximizeEnabled"
           type="button"
-          class="ds-floating-window__btn"
+          class="ds-btn ds-btn--icon ds-btn--ghost ds-floating-window__btn"
           :aria-label="maximizedActive ? '还原浮窗' : '最大化浮窗'"
           :title="maximizedActive ? '还原' : '最大化'"
           :aria-pressed="maximizedActive ? 'true' : 'false'"
@@ -725,7 +725,7 @@ const rootClass = computed(() => [
         </button>
         <button
           type="button"
-          class="ds-floating-window__btn"
+          class="ds-btn ds-btn--icon ds-btn--ghost ds-floating-window__btn"
           aria-label="关闭浮窗"
           data-no-drag
           data-test="floating-window-close"
@@ -854,23 +854,11 @@ const rootClass = computed(() => [
 
 .ds-floating-window__btn {
   flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  /* 44px 触摸目标（平板/手机形态）；桌面看起来偏大但保证三端一致可点 */
+  /* 44px 触摸目标（平板/手机形态）；桌面看起来偏大但保证三端一致可点。
+     #1375：配色 / 悬停 / 按下 / 焦点由共享 .ds-btn--icon + .ds-btn--ghost 提供，
+     本地类只保留 44px 几何（DESIGN 24/28/32 三档之外的浮窗标题栏特例）。 */
   width: var(--spacer-40);
   height: var(--spacer-40);
-  background: transparent;
-  border: none;
-  border-radius: var(--radius-8);
-  color: var(--icon-secondary);
-  cursor: pointer;
-  transition: background-color 120ms cubic-bezier(.2, 0, 0, 1), color 120ms cubic-bezier(.2, 0, 0, 1);
-}
-
-.ds-floating-window__btn:hover {
-  background: var(--bg-overlay-l2);
-  color: var(--icon-default);
 }
 
 .ds-floating-window__body {

@@ -237,7 +237,7 @@ defineExpose({ focusMenuToggle: () => { mobileTriggerRef.value?.focus() } })
     <div class="topbar__left">
       <button type="button"
         ref="mobileTriggerRef"
-        class="topbar__hamburger"
+        class="topbar__hamburger ds-btn ds-btn--lg ds-btn--icon ds-btn--ghost"
         aria-label="打开导航菜单"
         @click="emit('toggleMobile')"
       >
@@ -317,7 +317,7 @@ defineExpose({ focusMenuToggle: () => { mobileTriggerRef.value?.focus() } })
       <!-- 消息中心入口（ADR 0060 决策 6）：未读时显示计数徽标 -->
       <button
         type="button"
-        class="topbar__notify"
+        class="topbar__notify ds-btn ds-btn--icon ds-btn--ghost"
         :aria-label="notifyStore.unreadCount > 0
           ? `消息中心，${notifyStore.unreadCount} 条未读`
           : '消息中心'"
@@ -351,25 +351,10 @@ defineExpose({ focusMenuToggle: () => { mobileTriggerRef.value?.focus() } })
 </template>
 
 <style scoped>
+/* #1375：视觉（尺寸/圆角/底色/文字色/悬停）由共享 `.ds-btn ds-btn--icon ds-btn--ghost` 提供，
+   本地类只保留未读徽标的定位上下文。 */
 .topbar__notify {
   position: relative;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  height: 28px;
-  padding: 0;
-  border: 1px solid transparent;
-  border-radius: var(--radius-8);
-  background: transparent;
-  color: var(--icon-secondary);
-  cursor: pointer;
-  transition: background 120ms ease, color 120ms ease;
-}
-
-.topbar__notify:hover {
-  background: var(--bg-overlay-l2);
-  color: var(--icon-default);
 }
 
 /* #332：这两枚图标按钮贴着视口顶（28px 按钮居中在 32px 顶栏里，上沿距视口 1.5px），

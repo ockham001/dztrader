@@ -197,6 +197,26 @@ describe('LoginView', () => {
     await w.vm.$nextTick()
     expect((w.find('input#password').element as HTMLInputElement).type).toBe('text')
   })
+
+  it('密码可见性切换按钮走共享图标按钮族（#1375）', () => {
+    const w = mount(LoginView)
+    const toggle = w.find('button[aria-label="显示密码"]')
+    expect(toggle.classes()).toEqual(
+      expect.arrayContaining(['ds-btn', 'ds-btn--sm', 'ds-btn--icon', 'ds-btn--ghost']),
+    )
+  })
+
+  it('登录中态使用共享 .ds-btn__spinner 且保留「登录中...」文案与禁用（#1375）', async () => {
+    const auth = useAuthStore()
+    const w = mount(LoginView)
+    auth.loading = true
+    await w.vm.$nextTick()
+    const submit = w.find('.login-submit')
+    expect(submit.find('.ds-btn__spinner').exists()).toBe(true)
+    expect(submit.find('.login-submit__loading').exists()).toBe(false)
+    expect(submit.text()).toContain('登录中...')
+    expect(submit.attributes('disabled')).toBeDefined()
+  })
 })
 // #207 C5：原生 required + 首屏聚焦用户名（SPA 下 autofocus 不可靠，用 onMounted focus）
 describe('LoginView 表单可用性（#207 C5）', () => {

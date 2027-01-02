@@ -76,11 +76,14 @@ const label = computed(() => `查看账户 ${props.name} 的账户 ID`)
   opacity: 0.55;
 }
 
-.td-account-cell:hover .td-account-cell__name {
-  text-decoration: underline;
-}
+/* #1375：hover 仅细指针设备生效，防触摸粘滞 */
+@media (hover: hover) {
+  .td-account-cell:hover .td-account-cell__name {
+    text-decoration: underline;
+  }
 
-.td-account-cell:hover .td-account-cell__hint {
-  opacity: 1;
+  .td-account-cell:hover .td-account-cell__hint {
+    opacity: 1;
+  }
 }
 </style>

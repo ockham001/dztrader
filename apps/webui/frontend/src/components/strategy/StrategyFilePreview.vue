@@ -1488,8 +1488,11 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 
-.strategy-file-preview__log-item:hover {
-  border-color: var(--border-neutral-l2);
+/* #1375：hover 仅细指针设备生效，防触摸粘滞 */
+@media (hover: hover) {
+  .strategy-file-preview__log-item:hover {
+    border-color: var(--border-neutral-l2);
+  }
 }
 
 .strategy-file-preview__log-item:focus-visible {
