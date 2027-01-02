@@ -90,8 +90,9 @@ function isInsideCoarseMedia(rule: Rule): boolean {
   return false
 }
 
-/** 按钮族本地类（含已转共享但仍保留的几何钩子、豁免结构按钮）。页签/选择器/菜单项不在此列。 */
-const BUTTON_FAMILY_LOCAL_CLASSES = [
+/** 按钮族类（含已转共享但仍保留的几何钩子、豁免结构按钮、CSS-only 共享按钮原子）。
+ *  页签 / 选择器 / 菜单项 / 复选开关不在此列（各归 #1376/#1377/#1378）。 */
+const BUTTON_FAMILY_HOVER_CLASSES = [
   'default-password-banner__action',
   'about-btn',
   'floating-entry-btn',
@@ -120,6 +121,9 @@ const BUTTON_FAMILY_LOCAL_CLASSES = [
   'monitor-view__value-btn',
   'ds-pagination__item',
   'ds-sort-header',
+  'ds-notif__close',
+  'tag-remove',
+  'stepper',
 ] as const
 
 function escapeRe(s: string): string {
@@ -129,7 +133,7 @@ function escapeRe(s: string): string {
 function touchesButtonFamily(selector: string): boolean {
   if (/\.ds-btn\b/.test(selector) || /\.ds-link-btn\b/.test(selector)) return true
   // 允许 BEM 修饰类后缀（如 `.order-ticket__submit--buy:hover`）
-  return BUTTON_FAMILY_LOCAL_CLASSES.some((cls) => new RegExp(`\\.${escapeRe(cls)}(?![\\w])`).test(selector))
+  return BUTTON_FAMILY_HOVER_CLASSES.some((cls) => new RegExp(`\\.${escapeRe(cls)}(?![\\w])`).test(selector))
 }
 
 describe('#1375 按钮族 :hover 规则包在 @media (hover: hover) 内', () => {
@@ -166,7 +170,7 @@ describe('#1375 按钮族 :hover 规则包在 @media (hover: hover) 内', () => 
 const EXEMPT_NATIVE_BUTTON_CLASSES: Record<string, string> = {
   'ds-tab': '页签（#1378 族：共享 .ds-tab 样式，不在 .ds-btn 家族）',
   'strategy-file-workspace__tab': '工作区文件标签页 role=tab（#1378 页签族）',
-  'strategy-file-workspace__tab-close': '工作区标签页关闭（#1378 页签条；随 #1380 工作区改版）',
+  'strategy-file-workspace__tab-close': '工作区标签页关闭（页签条内图标按钮，随页签族统一处理）',
   'ds-dropdown__trigger': '下拉选择器触发器（#1376 选择器族）',
   'ds-dropdown__item': '下拉选择器选项 role=menuitem（#1376 选择器族）',
   'ds-sync-select__trigger': '同步选择器触发器（#1376 选择器族）',
@@ -176,16 +180,16 @@ const EXEMPT_NATIVE_BUTTON_CLASSES: Record<string, string> = {
   'ds-datepicker__day': '日期选择器日格（#1376 选择器族）',
   'ds-timepicker__trigger': '时间选择器触发器（#1376 选择器族）',
   'ds-timepicker__item': '时间选择器选项（#1376 选择器族）',
-  'ds-menu__item': '菜单项 role=menuitem（共享 .ds-menu__item 模式；#1376 菜单/选择器族）',
-  'user-menu__item': '侧栏用户菜单项 role=menuitem（菜单模式）',
-  'theme-dropdown__item': '顶栏主题菜单项 role=menuitem（菜单模式）',
-  'more-menu__item': 'MoreMenu 菜单项 role=menuitem（菜单模式）',
+  'ds-menu__item': '菜单项 role=menuitem（共享菜单模式，不是按钮变体）',
+  'user-menu__item': '侧栏用户菜单项 role=menuitem（共享菜单模式，不是按钮变体）',
+  'theme-dropdown__item': '顶栏主题菜单项 role=menuitem（共享菜单模式，不是按钮变体）',
+  'more-menu__item': 'MoreMenu 菜单项 role=menuitem（共享菜单模式，不是按钮变体）',
   'dashboard-pos-filter__trigger': '持仓账户筛选触发器（#1376 选择器族）',
   'ds-pagination__item': '分页按钮（共享 .ds-pagination__item 原子，不在 .ds-btn 家族）',
   'ds-sort-header': '表头行排序按钮（共享 SortableColumnHeader，几何绑定表头）',
-  'strategy-file-workspace__shortcut': '工作区快捷入口行（行入口；#1380 工作区改版）',
-  'strategy-file-tree__entry': '工作区文件树行（树/列表行入口；#1380 工作区改版）',
-  'strategy-file-tree__op': '工作区树行内文字操作（#1380 改为行内 ⋯ 菜单）',
+  'strategy-file-workspace__shortcut': '工作区快捷入口行（行/列表入口，不是按钮变体）',
+  'strategy-file-tree__entry': '工作区文件树行（树/列表行入口，不是按钮变体）',
+  'strategy-file-tree__op': '工作区树行内文字操作（#1380/#1381 行内 ⋯ 菜单与冲突弹窗落地后退役）',
   'strategy-file-preview__log-item': '日志文件列表项（行/列表选择入口）',
   'td-account-cell': '表格账户单元格入口（整格可点，几何随单元格）',
   'monitor-view__value-btn': '监控页自绘可点读数/趋势图入口（内联文本，coarse 44px 已有）',
@@ -287,12 +291,19 @@ describe('#1375 原生 <button> 要么使用共享按钮类，要么在豁免清
     expect(undocumented, '豁免类未写入 DESIGN.md ### Buttons 段').toEqual([])
   })
 
-  it('按钮族类清单与豁免清单不漂移（防漏列/重名）', () => {
+  it('豁免清单键不重复，且每个豁免类都确实被原生按钮使用（无过期豁免）', () => {
     const exempt = Object.keys(EXEMPT_NATIVE_BUTTON_CLASSES)
     expect(new Set(exempt).size).toBe(exempt.length)
-    // 豁免类不得再被当作共享按钮族 hover 规则扫描对象之外的盲区：
-    // 本表是原生按钮豁免的唯一真相源，DESIGN.md 与实现同步。
-    expect(exempt.length).toBeGreaterThanOrEqual(30)
+    const used = new Set<string>()
+    for (const { template } of vueFiles) {
+      for (const btn of extractButtons(template)) {
+        const staticClass = packageAttr(btn.attrs, 'class') ?? ''
+        for (const token of staticClass.split(/\s+/)) {
+          if (token in EXEMPT_NATIVE_BUTTON_CLASSES) used.add(token)
+        }
+      }
+    }
+    expect([...used].sort(), '豁免清单与实际原生 <button> 类不一致').toEqual([...exempt].sort())
   })
 })
 

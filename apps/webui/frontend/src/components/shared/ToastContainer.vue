@@ -139,8 +139,10 @@ const ICON_MAP: Record<string, string> = {
 }
 
 /* 关闭图标按钮：20px 与正文首行对齐（20px 按钮对 18px 行高）；#1375 共享 .ds-btn--sm.ds-btn--icon
-   提供配色/悬停/触屏 44px 命中区（coarse 的 min-width/min-height 覆盖本地 20px 几何）。 */
-.ds-toast__close {
+   提供配色/悬停/触屏 44px 命中区。重复类名把本地几何提到 (0,3,0)：全局
+   `.ds-btn--icon.ds-btn--sm { width: 24px }` 是 (0,2,0)，而构建产物里 SFC 样式先于全局
+   CSS 注入，同特异性会被它反压回 24px（20px 桌面几何必须用更高特异性钉住）。 */
+.ds-toast__close.ds-toast__close {
   flex-shrink: 0;
   width: 20px;
   height: 20px;

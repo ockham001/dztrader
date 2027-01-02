@@ -417,7 +417,7 @@ pre {
     .dialog-field > .ds-textarea { flex: 1; min-width: 0; }
     /* #1375：文本链接按钮共享原子（消息/通知展开、全部已读、筛选全选等文字动作）。
        --status 用于 primary 色文字链接（原消息展开按钮），--strong 用于强调墨色文字动作。 */
-    .ds-link-btn { background: transparent; border: none; color: var(--text-tertiary); font-size: var(--body-xs-font-size); cursor: pointer; padding: 0; }
+    .ds-link-btn { background: transparent; border: none; color: var(--text-tertiary); font: inherit; font-size: var(--body-xs-font-size); cursor: pointer; padding: 0; }
     .ds-link-btn--status { color: var(--status-primary-default); }
     .ds-link-btn--strong { color: var(--text-default); }
     @media (hover: hover) {
