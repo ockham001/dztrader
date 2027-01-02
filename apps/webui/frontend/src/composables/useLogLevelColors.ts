@@ -8,7 +8,8 @@ export const LEVEL_COLORS: Record<string, string> = {
   info: 'var(--status-success-default)',
   warning: 'var(--status-alert-default)',
   error: 'var(--status-error-default)',
-  critical: '#b000ff',
+  // #1373：GitHub 日志色板 invalid（原裸紫色值收编为 --log-critical）
+  critical: 'var(--log-critical)',
 }
 
 export function levelColor(level: string): string {

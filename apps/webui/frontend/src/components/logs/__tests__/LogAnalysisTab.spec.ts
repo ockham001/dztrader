@@ -243,10 +243,12 @@ describe('LogAnalysisTab · 既有交互回归（#1180 接入列宽后）', () =
 
 // #1372：图表色不再硬编码旧状态色 hex（与同页 statCards 的 --status-* token 不一致）；
 // ECharts Canvas 不认 var()，故从根元素解析当前主题的 token 计算值。
-describe('LogAnalysisTab · 图表颜色走 CSS token（#1372）', () => {
-  it('不再残留旧状态色 hex，改为从 --status-* token 解析', () => {
+// #1373：critical 的裸 #b000ff 一并收编为 --log-critical（日志色板统一 GitHub 色板）。
+describe('LogAnalysisTab · 图表颜色走 CSS token（#1372 / #1373）', () => {
+  it('不再残留旧状态色 hex 与 #b000ff，改为从 --status-* / --log-critical token 解析', () => {
     const src = readFileSync(join(__dirname, '../LogAnalysisTab.vue'), 'utf8')
     expect(src, '仍硬编码旧状态色 hex').not.toMatch(/#(?:15A877|FEA900|E8463A)\b/i)
+    expect(src, 'critical 仍硬编码 #b000ff').not.toMatch(/#b000ff\b/i)
     for (const token of [
       '--status-success-default',
       '--status-alert-default',
@@ -254,5 +256,8 @@ describe('LogAnalysisTab · 图表颜色走 CSS token（#1372）', () => {
     ]) {
       expect(src, `图表色未消费 ${token}`).toContain(`resolveThemeToken('${token}')`)
     }
+    expect(src, 'critical 图表色未走 --log-critical').toContain(
+      "critical: resolveThemeToken('--log-critical')",
+    )
   })
 })

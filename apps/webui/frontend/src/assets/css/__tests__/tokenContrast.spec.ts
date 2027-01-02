@@ -297,6 +297,15 @@ const CONTRAST_PAIRS: readonly ContrastPair[] = [
   { id: 'focus-ring-on-base', usage: '键盘焦点环 on 页面底色', fg: '--border-focus', bg: '--bg-base-default', base: '--bg-base-default', min: 4.5 },
   { id: 'focus-ring-on-card', usage: '键盘焦点环 on 卡片/面板底', fg: '--border-focus', bg: '--bg-card', base: '--bg-card', min: 4.5 },
   { id: 'focus-ring-on-tertiary', usage: '键盘焦点环 on 三级底（dialog-form 段）', fg: '--border-focus', bg: '--bg-base-tertiary', base: '--bg-base-tertiary', min: 4.5 },
+
+  // #1373：文本选中方案 B（灰阶选区）。--selection-fg 是 var(--text-default) 别名（三段同值），
+  // 选中文字永远用当前主题的正文色。实测浅 #0F1115 on #D4D4D4 = 12.75:1、深 #F9FAFB on
+  // #43454A = 9.18:1，均远超 4.5:1；--selection-bg 三段字面值在 theme.css。
+  { id: 'selection-text-on-selection', usage: '选中文本（方案 B 灰阶选区，#1373）', fg: '--selection-fg', bg: '--selection-bg', base: '--bg-base-default', min: 4.5 },
+  // #1373：日志查看器 critical 级别色收编为 --log-critical（GitHub invalid 槽位），承载级别标签
+  // 文字（LogViewerTab .log-level-tag / LogLevelControlTab）与图表分类色。实测浅 #82071E on
+  // #F9FAFB = 10.06:1、深 #FFA198 on #1B1B1C = 8.85:1。
+  { id: 'log-critical-on-card', usage: '日志 critical 级别标签文字 on 卡片底（#1373）', fg: '--log-critical', bg: '--bg-card', base: '--bg-card', min: 4.5 },
 ]
 
 interface ContrastViolation {

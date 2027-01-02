@@ -13,6 +13,10 @@
  *   纯文本，不崩溃；
  * - 外部 modelValue 变化（重载 / 切换策略）且不同于当前文档时替换文档内容；
  * - unmount 时销毁 EditorView。
+ *
+ * #1373：语法高亮改用 GitHub Light/Dark HighlightStyle（与 DSH 代码查看器同款），随应用主题
+ * （html.dark / html.light 或 system prefers-color-scheme）经 Compartment 切换；选区层主题
+ * 消费 theme.css 的 --selection-bg / --selection-fg。编辑 / 保存 / 只读 / 语言语义不变。
  */
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { EditorView, basicSetup } from 'codemirror'
@@ -22,6 +26,12 @@ import {
   loadStrategyFileLanguage,
   type StrategyFileLanguage,
 } from '@/components/strategy/strategyFileLanguages'
+import {
+  codeMirrorSelectionTheme,
+  githubHighlightTheme,
+  isAppDarkTheme,
+  observeAppDarkTheme,
+} from '@/composables/codeMirrorGithubTheme'
 
 const props = withDefaults(defineProps<{
   modelValue: string
@@ -45,12 +55,14 @@ const editableComp = new Compartment()
 const readOnlyComp = new Compartment()
 const languageComp = new Compartment()
 const ariaComp = new Compartment()
+const themeComp = new Compartment()
 
 let view: EditorView | null = null
 // 外部同步文档时抑制 updateListener 回发（避免无意义的 v-model 往返）。
 let applyingExternal = false
 let languageSeq = 0
 let disposed = false
+let disposeThemeObserver: (() => void) | null = null
 
 function editableExtensions(disabled: boolean): Extension[] {
   return [
@@ -90,6 +102,8 @@ onMounted(() => {
       extensions: [
         basicSetup,
         EditorView.lineWrapping,
+        codeMirrorSelectionTheme,
+        themeComp.of(githubHighlightTheme(isAppDarkTheme())),
         ariaComp.of(ariaExtension(props.ariaLabel)),
         languageComp.of([]),
         ...editableExtensions(props.disabled),
@@ -101,6 +115,10 @@ onMounted(() => {
       ],
     }),
     parent: rootEl.value,
+  })
+  disposeThemeObserver = observeAppDarkTheme((dark) => {
+    if (disposed || !view) return
+    view.dispatch({ effects: themeComp.reconfigure(githubHighlightTheme(dark)) })
   })
   void applyLanguage(props.format, props.modelValue ?? '')
 })
@@ -141,6 +159,8 @@ watch(() => props.modelValue, (value) => {
 onBeforeUnmount(() => {
   disposed = true
   languageSeq += 1
+  disposeThemeObserver?.()
+  disposeThemeObserver = null
   view?.destroy()
   view = null
 })
