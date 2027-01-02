@@ -4,6 +4,7 @@ import Icon from '@/components/shared/Icon.vue'
 import Modal from '@/components/shared/Modal.vue'
 import TableTextCell from '@/components/shared/TableTextCell.vue'
 import ColumnResizeHandle from '@/components/shared/ColumnResizeHandle.vue'
+import SyncCheckbox from '@/components/shared/SyncCheckbox.vue'
 import { useNativeTableColumnWidths } from '@/composables/useNativeTableColumnWidths'
 import type { NativeTableColumn } from '@/composables/useNativeTableColumnWidths'
 import {
@@ -212,16 +213,15 @@ function onFrontendAddressBlur(
           <tr v-for="fe in broker.frontends" :key="fe.address">
             <!-- enabled 为 checkbox 语义, 多个前置可同时启用, CTP 自动故障切换 -->
             <td :style="columnWidths.columnWidthStyle(enabledColumn)">
-              <label class="ds-check front-table__check" :title="!isStateIdle(src.process_state, src.loginState) ? '需在未登录状态下操作' : ''">
-                <input
-                  type="checkbox"
-                  :checked="fe.enabled"
-                  :disabled="!isStateIdle(src.process_state, src.loginState) || src.frontendTogglePending"
-                  :aria-label="`启用前置 ${fe.address}`"
-                  @change="store.setFrontendEnabled(src.id, broker.name, fe.address, ($event.target as HTMLInputElement).checked)"
-                >
-                <span class="ds-check__box"></span>
-              </label>
+              <SyncCheckbox
+                class="ds-check--dense front-table__check"
+                :title="!isStateIdle(src.process_state, src.loginState) ? '需在未登录状态下操作' : ''"
+                :model-value="fe.enabled"
+                :pending="src.frontendTogglePending"
+                :disabled="!isStateIdle(src.process_state, src.loginState)"
+                :label="`启用前置 ${fe.address}`"
+                @change="(v: boolean) => store.setFrontendEnabled(src.id, broker.name, fe.address, v)"
+              />
             </td>
             <!-- F-C2: 地址可编辑, 失焦且值改变才下发 -->
             <td :style="columnWidths.columnWidthStyle(addressColumn)">
@@ -342,7 +342,8 @@ function onFrontendAddressBlur(
 /* ── #346：模板静态内联样式归位（只搬运不改值）── */
 /* 列宽已迁入列元数据（#1179；宽度唯一来源）；这里只保留非宽度的对齐样式 */
 .front-table__col-actions { text-align: right; }
-/* 紧凑 checkbox：压掉 .ds-check 的默认 min-height（原内联 :style minHeight: 'auto'） */
+/* 紧凑 checkbox：压掉 .ds-check 的默认 min-height（原内联 :style minHeight: 'auto'）；
+   行内 36px 的触屏命中区由共享 `.ds-check--dense` 的 44×44 ::after 承担（#1377）。 */
 .front-table__check { min-height: auto; }
 /* 标签单元格等宽字体小字号（原内联 :style fontSize） */
 .front-table__label { font-size: var(--body-sm-font-size); }

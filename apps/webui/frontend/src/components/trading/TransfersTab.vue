@@ -510,15 +510,18 @@ watch(filterAccountOptions, options => {
             <!-- 行首选择列：固定 24px 工具列，不在 COLUMNS 里、不参与测宽 / 拖拽 / 列设置；
                  工具列不可排（无排序入口、无 aria-sort） -->
             <span class="td-transfer__col td-transfer__col--select" role="columnheader">
-              <input
-                type="checkbox"
-                :checked="allSelected"
-                :indeterminate.prop="someSelected"
-                :disabled="store.rows.length === 0"
-                aria-label="全选已加载的转账流水行"
-                data-test="td-transfers-select-all"
-                @change="toggleSelectAll"
-              >
+              <label class="ds-check ds-check--dense td-transfer__select">
+                <input
+                  type="checkbox"
+                  :checked="allSelected"
+                  :indeterminate.prop="someSelected"
+                  :disabled="store.rows.length === 0"
+                  aria-label="全选已加载的转账流水行"
+                  data-test="td-transfers-select-all"
+                  @change="toggleSelectAll"
+                >
+                <span class="ds-check__box"></span>
+              </label>
             </span>
             <span
               v-for="column in visibleColumns"
@@ -559,13 +562,16 @@ watch(filterAccountOptions, options => {
               <template #default="{ item }">
                 <div class="td-transfer" :data-transfer-key="transferKey(item)" role="row">
                   <span class="td-transfer__col td-transfer__col--select" role="cell">
-                    <input
-                      type="checkbox"
-                      :checked="selectedKeys.has(transferKey(item))"
-                      :aria-label="`选择转账流水 ${transferKey(item)}`"
-                      data-test="td-transfer-select"
-                      @change="toggleRowSelection(item)"
-                    >
+                    <label class="ds-check ds-check--dense td-transfer__select">
+                      <input
+                        type="checkbox"
+                        :checked="selectedKeys.has(transferKey(item))"
+                        :aria-label="`选择转账流水 ${transferKey(item)}`"
+                        data-test="td-transfer-select"
+                        @change="toggleRowSelection(item)"
+                      >
+                      <span class="ds-check__box"></span>
+                    </label>
                   </span>
                   <span class="td-transfer__col td-transfer__col--time" role="cell" :style="cellStyle('time')" :title="transferCellTitle(item, 'time')">{{ formatTdTime(item.time) }}</span>
                   <!-- 账户名称列：TdAccountCell 根是原生 button，cell 语义用 display: contents 容器包一层 -->
@@ -841,6 +847,7 @@ watch(filterAccountOptions, options => {
 
 /* 行选择列：固定工具列 24px（不在 COLUMNS 里、不参与测宽 / 拖拽 / 列设置；表头与数据行同一类保证对齐） */
 .td-transfer__col--select { flex: 0 0 24px; display: flex; align-items: center; }
+.td-transfer__select { min-height: 0; }
 
 /* 表头单元格：共享列宽手柄（ColumnResizeHandle）的定位锚点 */
 .td-transfer__col--head {

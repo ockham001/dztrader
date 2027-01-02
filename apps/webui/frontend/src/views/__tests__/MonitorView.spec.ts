@@ -1307,6 +1307,7 @@ describe('MonitorView「显示全部网卡」开关（#77 走配置即时生效�
     await wrapper.vm.$nextTick()
     const input = wrapper.find('[data-test="monitor-network-show-all"] input[type="checkbox"]')
     expect((input.element as HTMLInputElement).checked).toBe(false)
+    expect(wrapper.find('[data-test="monitor-network-show-all-state"]').text()).toBe('未启用')
   })
 
   it('hide_virtual=false → 开关打开（显示全部网卡）', async () => {
@@ -1317,6 +1318,29 @@ describe('MonitorView「显示全部网卡」开关（#77 走配置即时生效�
     await wrapper.vm.$nextTick()
     const input = wrapper.find('[data-test="monitor-network-show-all"] input[type="checkbox"]')
     expect((input.element as HTMLInputElement).checked).toBe(true)
+    expect(wrapper.find('[data-test="monitor-network-show-all-state"]').text()).toBe('已启用')
+  })
+
+  it('状态文字与禁用原因可见（#1377）：admin 无原因提示，非 admin 显示原因与 title', async () => {
+    vi.mocked(sysmonApi.getSnapshot).mockResolvedValue(makeSysmonSnapshot({ resourceData: true }))
+    const wrapper = await mountView()
+    const store = useSysmonStore()
+
+    setRole('admin')
+    store.applyConfig(makeSysmonConfig({ network: { hide_virtual: false } }))
+    await wrapper.vm.$nextTick()
+    expect(wrapper.find('[data-test="monitor-network-show-all-state"]').text()).toBe('已启用')
+    expect(wrapper.find('[data-test="monitor-network-show-all-reason"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="monitor-network-show-all"] label.ds-switch').attributes('title')).toBe('')
+
+    setRole('user')
+    store.applyConfig(makeSysmonConfig({ network: { hide_virtual: true } }))
+    await wrapper.vm.$nextTick()
+    expect(wrapper.find('[data-test="monitor-network-show-all-state"]').text()).toBe('未启用')
+    expect(wrapper.find('[data-test="monitor-network-show-all-reason"]').text()).toBe('仅管理员可修改')
+    expect(wrapper.find('[data-test="monitor-network-show-all"] label.ds-switch').attributes('title')).toBe(
+      '仅管理员可修改网卡显示',
+    )
   })
 
   it('admin 打开开关：下发 PUT network.hide_virtual=false，pending 保持到 WS sysmon_config 到达', async () => {

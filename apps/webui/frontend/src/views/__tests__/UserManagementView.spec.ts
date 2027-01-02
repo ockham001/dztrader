@@ -149,6 +149,7 @@ describe('UserManagementView', () => {
     await flushPromises()
     const sw = w.find('.sync-switch')
     expect(sw.exists()).toBe(true)
+    expect(w.find('[data-test="um-lockout-state"]').text()).toBe('未启用')
 
     await sw.trigger('click')
     expect(spy).toHaveBeenCalledWith(true)
@@ -156,6 +157,7 @@ describe('UserManagementView', () => {
     // 模拟异步下发成功后镜像回推 true，再次点击应下发 false
     store.securityConfig.login_lockout_enabled = true
     await w.vm.$nextTick()
+    expect(w.find('[data-test="um-lockout-state"]').text()).toBe('已启用')
     await sw.trigger('click')
     expect(spy).toHaveBeenLastCalledWith(false)
     expect(spy).toHaveBeenCalledTimes(2)

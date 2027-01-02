@@ -543,15 +543,18 @@ watch(filterAccountOptions, options => {
             <!-- 行首选择列：固定 24px 的工具列，不在 COLUMNS 里，不参与测宽 / 拖拽 / 列设置；
                  工具列不可排（无排序入口、无 aria-sort） -->
             <span class="td-trade__col td-trade__col--select" role="columnheader">
-              <input
-                type="checkbox"
-                :checked="allSelected"
-                :indeterminate.prop="someSelected"
-                :disabled="store.rows.length === 0"
-                aria-label="全选已加载的成交行"
-                data-test="td-trades-select-all"
-                @change="toggleSelectAll"
-              >
+              <label class="ds-check ds-check--dense td-trade__select">
+                <input
+                  type="checkbox"
+                  :checked="allSelected"
+                  :indeterminate.prop="someSelected"
+                  :disabled="store.rows.length === 0"
+                  aria-label="全选已加载的成交行"
+                  data-test="td-trades-select-all"
+                  @change="toggleSelectAll"
+                >
+                <span class="ds-check__box"></span>
+              </label>
             </span>
             <!-- 表头只渲染**当前生效可见**的列（机制 #854 / 本表 #858 接入：显隐由列状态对象裁决，不再用 @media
                  类）；列顺序来自 state.order，行内 flex order 与数据行同一份 cellStyle 派生。
@@ -596,13 +599,16 @@ watch(filterAccountOptions, options => {
               <template #default="{ item }">
                 <div class="td-trade" :data-trade-id="item.trade_id" role="row">
                   <span class="td-trade__col td-trade__col--select" role="cell">
-                    <input
-                      type="checkbox"
-                      :checked="selectedKeys.has(tradeKey(item))"
-                      :aria-label="`选择成交 ${tradeKey(item)}`"
-                      data-test="td-trade-select"
-                      @change="toggleRowSelection(item)"
-                    >
+                    <label class="ds-check ds-check--dense td-trade__select">
+                      <input
+                        type="checkbox"
+                        :checked="selectedKeys.has(tradeKey(item))"
+                        :aria-label="`选择成交 ${tradeKey(item)}`"
+                        data-test="td-trade-select"
+                        @change="toggleRowSelection(item)"
+                      >
+                      <span class="ds-check__box"></span>
+                    </label>
                   </span>
                   <span class="td-trade__col td-trade__col--date" role="cell" :style="cellStyle('date')" :title="tradeCellTitle(item, 'date')">{{ formatTdDate(item.date) }}</span>
                   <span class="td-trade__col td-trade__col--time" role="cell" :style="cellStyle('time')" :title="tradeCellTitle(item, 'time')">{{ formatTdTime(item.time) }}</span>
@@ -899,6 +905,7 @@ watch(filterAccountOptions, options => {
 /* 行首选择列：固定 24px 的工具列——不在 COLUMNS 里，不参与列宽测宽 / 拖拽 / 列设置
    （表头与数据行同一类，保证列对齐） */
 .td-trade__col--select { flex: 0 0 24px; display: flex; align-items: center; }
+.td-trade__select { min-height: 0; }
 
 /* 表头单元格：共享列宽手柄（ColumnResizeHandle）的定位锚点 */
 .td-trade__col--head {

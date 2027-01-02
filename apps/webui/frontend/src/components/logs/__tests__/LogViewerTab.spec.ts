@@ -287,13 +287,13 @@ describe('实时开关禁用态解释（#207 C2）', () => {
     const w = mount(LogViewerTab, { global: { stubs } })
 
     const tail = w.find('[data-test="log-tail-switch"]')
-    expect((tail.element as HTMLInputElement).disabled).toBe(true)
+    expect((tail.find('input[type="checkbox"]').element as HTMLInputElement).disabled).toBe(true)
     const hint = w.find('[data-test="log-tail-hint"]')
     expect(hint.exists()).toBe(true)
     // 文案与后端退订 toast 共用同一常量（composables/logTailNotice）
     expect(hint.text()).toBe(SELF_LOG_TAIL_DISABLED_TEXT)
-    // 可见文案与 hover 说明同源，用户不必猜
-    expect(tail.element.closest('label')?.getAttribute('title')).toContain('反馈循环')
+    // 可见文案与 hover 说明同源，用户不必猜（title 透传到 SyncSwitch 根 label）
+    expect(tail.attributes('title')).toContain('反馈循环')
 
     w.unmount()
   })
@@ -308,7 +308,7 @@ describe('实时开关禁用态解释（#207 C2）', () => {
     const w = mount(LogViewerTab, { global: { stubs } })
 
     const tail = w.find('[data-test="log-tail-switch"]')
-    expect((tail.element as HTMLInputElement).disabled).toBe(false)
+    expect((tail.find('input[type="checkbox"]').element as HTMLInputElement).disabled).toBe(false)
     expect(w.find('[data-test="log-tail-hint"]').exists()).toBe(false)
 
     w.unmount()
@@ -323,7 +323,7 @@ describe('实时开关禁用态解释（#207 C2）', () => {
     store.selectedLogger = 'dztraderd'
 
     const w = mount(LogViewerTab, { global: { stubs } })
-    const tail = w.find('[data-test="log-tail-switch"]')
+    const tail = w.find('[data-test="log-tail-switch"] input[type="checkbox"]')
     expect(tail.attributes('aria-label')).toBe('实时')
     w.unmount()
   })
@@ -337,8 +337,52 @@ describe('实时开关禁用态解释（#207 C2）', () => {
 
     const w = mount(LogViewerTab, { global: { stubs } })
 
-    expect((w.find('[data-test="log-tail-switch"]').element as HTMLInputElement).disabled).toBe(true)
+    expect((w.find('[data-test="log-tail-switch"] input[type="checkbox"]').element as HTMLInputElement).disabled).toBe(true)
     expect(w.find('[data-test="log-tail-hint"]').exists()).toBe(false)
+
+    w.unmount()
+  })
+
+  // #1377：开关是纯图形控件，当前状态必须有可见文字（非乐观等待下镜像才是唯一真相）
+  it('状态文字镜像 store.tailEnabled（已关闭 ↔ 已开启）', async () => {
+    const store = useLogsStore()
+    store.selectedFile = 'logs/dztraderd/dztraderd.log'
+    store.selectedLogger = 'dztraderd'
+
+    const w = mount(LogViewerTab, { global: { stubs } })
+    expect(w.find('[data-test="log-tail-state"]').text()).toBe('已关闭')
+
+    // 点击开关：真实 toggleTail 同步更新 store 镜像，状态文字跟着翻转
+    const input = w.find('[data-test="log-tail-switch"] input[type="checkbox"]')
+    await input.setValue(true)
+    expect(store.tailEnabled).toBe(true)
+    expect(w.find('[data-test="log-tail-state"]').text()).toBe('已开启')
+    expect((input.element as HTMLInputElement).checked).toBe(true)
+
+    // 再点一次关闭：镜像回到 false，文字与勾选同步回退
+    await input.setValue(false)
+    expect(store.tailEnabled).toBe(false)
+    expect(w.find('[data-test="log-tail-state"]').text()).toBe('已关闭')
+    expect((input.element as HTMLInputElement).checked).toBe(false)
+
+    w.unmount()
+  })
+
+  it('非乐观契约：父组件未更新镜像时 DOM checked 回滚、状态文字保持原值', async () => {
+    const store = useLogsStore()
+    store.selectedFile = 'logs/dztraderd/dztraderd.log'
+    store.selectedLogger = 'dztraderd'
+    const spy = vi.spyOn(store, 'setTailEnabled').mockImplementation(() => {})
+
+    const w = mount(LogViewerTab, { global: { stubs } })
+    const input = w.find('[data-test="log-tail-switch"] input[type="checkbox"]')
+    await input.setValue(true)
+
+    // 只发出请求值；镜像（store.tailEnabled）未变 → DOM 立即回镜像值、状态文字仍为已关闭
+    expect(spy).toHaveBeenCalledWith(true)
+    expect(store.tailEnabled).toBe(false)
+    expect((input.element as HTMLInputElement).checked).toBe(false)
+    expect(w.find('[data-test="log-tail-state"]').text()).toBe('已关闭')
 
     w.unmount()
   })

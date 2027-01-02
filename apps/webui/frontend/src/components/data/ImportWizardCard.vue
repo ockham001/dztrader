@@ -1609,8 +1609,10 @@ onBeforeUnmount(() => {
   transition: border-color .12s, background .12s;
 }
 
-.import-wizard__option:hover {
-  border-color: var(--border-neutral-l2);
+@media (hover: hover) {
+  .import-wizard__option:hover {
+    border-color: var(--border-neutral-l2);
+  }
 }
 
 .import-wizard__option--selected {
@@ -1626,10 +1628,6 @@ onBeforeUnmount(() => {
 
 .import-wizard__option--disabled .import-wizard__option-title {
   color: var(--text-secondary);
-}
-
-.import-wizard__option--disabled .ds-check__box {
-  opacity: .5;
 }
 
 .import-wizard__option-body {
@@ -1676,6 +1674,12 @@ onBeforeUnmount(() => {
   background: var(--bg-base-secondary);
   border: 1px solid var(--border-neutral-l1);
   border-radius: var(--radius-8);
+}
+
+/* #1377：scoped 的 min-height: 0 会以更高特异性压过全局 coarse `.ds-check` 的 44px，
+   故在粗指针下显式恢复 44px 触屏命中区（桌面几何不变）。 */
+@media (pointer: coarse) {
+  .import-wizard__chip { min-height: 44px; }
 }
 
 .import-wizard__chip--selected {

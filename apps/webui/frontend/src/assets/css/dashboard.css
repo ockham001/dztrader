@@ -670,6 +670,10 @@
   color: var(--text-secondary);
 }
 
+@media (pointer: coarse) {
+  .dashboard-panel__check { min-height: 44px; }
+}
+
 /* 持仓账户筛选触发器（原内联把 button 的 UA 样式清掉，继承父级排版） */
 .dashboard-pos-filter__trigger {
   cursor: pointer;

@@ -17,6 +17,7 @@ import { useToastStore } from '@/stores/toast'
 import Dropdown from '@/components/shared/Dropdown.vue'
 import type { DropdownItem } from '@/components/shared/Dropdown.vue'
 import DatePicker from '@/components/shared/DatePicker.vue'
+import SyncSwitch from '@/components/shared/SyncSwitch.vue'
 import type { LogLine } from '@/types/api'
 
 const store = useLogsStore()
@@ -469,24 +470,18 @@ function formatTs(ts: string): string {
           title="复制当前显示的日志行（制表符分隔）"
           @click="copyFilteredResult"
         >复制结果</button>
-        <!-- 图形开关：可见名称「实时」写在 label 外的 span 里，读屏拿不到（同 SyncSwitch，
-             #233），故显式给 aria-label。nesting 让两条 lint 规则通过，但 lint 不查 label 有无文字 -->
-        <label
-          class="ds-switch"
-          :class="{ 'log-viewer__tail-switch--disabled': !!tailDisabledReason }"
+        <!-- 图形开关：可见名称「实时」写在 label 外的 span 里，读屏拿不到（#233），
+             故 SyncSwitch 显式传 label（aria-label）。状态文字让开关当前态可见（#1377）。 -->
+        <SyncSwitch
+          data-test="log-tail-switch"
+          :model-value="store.tailEnabled"
+          :disabled="!store.selectedFile || !!tailDisabledReason"
+          label="实时"
           :title="tailDisabledReason"
-        >
-          <input
-            type="checkbox"
-            :checked="store.tailEnabled"
-            :disabled="!store.selectedFile || !!tailDisabledReason"
-            data-test="log-tail-switch"
-            aria-label="实时"
-            @change="toggleTail"
-          >
-          <span class="ds-switch__track"><span class="ds-switch__thumb"></span></span>
-        </label>
+          @change="toggleTail"
+        />
         <span class="log-viewer__tail-label">实时</span>
+        <span class="log-viewer__tail-state" data-test="log-tail-state">{{ store.tailEnabled ? '已开启' : '已关闭' }}</span>
         <!-- #207 C2：禁用态必须有可见解释（原因此前只写在代码注释里） -->
         <span
           v-if="tailDisabledReason"
@@ -585,20 +580,20 @@ function formatTs(ts: string): string {
   white-space: nowrap;
 }
 
+/* #1377：开关当前状态可见文字（开关是纯图形控件，且等待期不乐观翻态） */
+.log-viewer__tail-state {
+  font-size: var(--body-xs-font-size);
+  line-height: var(--body-xs-line-height);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
 /* #207 C2：实时开关禁用态的解释文案（与开关同一行，弱化以免抢焦点） */
 .log-viewer__tail-hint {
   font-size: var(--body-xs-font-size);
   line-height: var(--body-xs-line-height);
   color: var(--text-tertiary);
   white-space: nowrap;
-}
-
-/* #207 C2：禁用态视觉（.ds-switch 本身只按 input:disabled 变灰，仍像可点）。
-   本页 scoped 类名，避免动全局组件库的 .ds-switch。
-   （#346 后 SyncSwitch 的禁用态光标/透明度也已由自身 `.ds-switch--disabled` 类承担。） */
-.log-viewer__tail-switch--disabled {
-  cursor: not-allowed;
-  opacity: 0.5;
 }
 
 .log-viewer__toolbar .ds-dropdown {

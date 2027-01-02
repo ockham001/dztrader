@@ -554,6 +554,10 @@ const hasFrontendWarning = computed(() => isCtp.value && activeFrontendCount.val
   flex-shrink: 0;
 }
 
+@media (pointer: coarse) {
+  .td-form__check { min-height: 44px; }
+}
+
 @media (max-width: 767.98px) {
   .td-form__grid {
     grid-template-columns: 1fr;

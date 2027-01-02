@@ -146,6 +146,7 @@ describe('RiskThresholdPanel · 阈值设置（S6 设置截图对象）', () => 
 
   it('风控总开关切换写 risk_control_enabled（不动阈值）', async () => {
     const wrapper = mountPanel()
+    expect(wrapper.find('[data-test="risk-risk-control-switch"]').attributes('title')).toBe('')
 
     await wrapper.find('[data-test="risk-risk-control-switch"] input').setValue(false)
     await flushPromises()
@@ -153,7 +154,7 @@ describe('RiskThresholdPanel · 阈值设置（S6 设置截图对象）', () => 
     expect(tdApi.updateAccount).toHaveBeenCalledWith('acc_a', { risk_control_enabled: false })
   })
 
-  it('非 admin：输入与保存禁用（写权限边界在界面层收敛）', () => {
+  it('非 admin：输入、保存与风控开关禁用并给出可见原因（写权限边界在界面层收敛）', () => {
     loginAsUser()
     const wrapper = mountPanel()
 
@@ -161,6 +162,8 @@ describe('RiskThresholdPanel · 阈值设置（S6 设置截图对象）', () => 
       .element as HTMLInputElement
     expect(input.disabled).toBe(true)
     expect(wrapper.find('[data-test="risk-threshold-save"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.find('[data-test="risk-risk-control-switch"]').attributes('title')).toBe('仅管理员可修改风控开关')
+    expect((wrapper.find('[data-test="risk-risk-control-switch"] input').element as HTMLInputElement).disabled).toBe(true)
   })
 })
 

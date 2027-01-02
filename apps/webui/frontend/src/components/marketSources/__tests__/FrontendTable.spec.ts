@@ -96,6 +96,58 @@ describe('FrontendTable', () => {
     expect(spy).toHaveBeenLastCalledWith(1, 'A券商', 'tcp://5.6.7.8:10211', true)
   })
 
+  // #1377：服务端驱动复选框走 SyncCheckbox 非乐观契约（等待镜像确认，不先翻视觉状态）
+  it('非乐观：点击后 DOM checked 立即回镜像值，镜像更新后才翻转', async () => {
+    const store = useMarketSourcesStore()
+    const spy = vi.spyOn(store, 'setFrontendEnabled').mockResolvedValue()
+    const w = mount(FrontendTable, { props: { source: sourceWith(), broker }, global: { stubs } })
+    const box = w.find('input[aria-label="启用前置 tcp://1.2.3.4:10211"]')
+    expect((box.element as HTMLInputElement).checked).toBe(true)
+
+    await box.setValue(false)
+    // 父组件镜像未更新前：原生 checkbox 被回滚到镜像值
+    expect((box.element as HTMLInputElement).checked).toBe(true)
+    expect(spy).toHaveBeenCalledWith(1, 'A券商', 'tcp://1.2.3.4:10211', false)
+
+    // 镜像更新（WS 回推）后才真正翻转
+    await w.setProps({
+      broker: {
+        ...broker,
+        frontends: [
+          { address: 'tcp://1.2.3.4:10211', label: '电信', enabled: false },
+          broker.frontends[1],
+        ],
+      },
+    })
+    expect((box.element as HTMLInputElement).checked).toBe(false)
+  })
+
+  it('pending：根 label 带 ds-check--pending 且 input 禁用（等待态 spinner）', () => {
+    const src = sourceWith({ frontendTogglePending: true })
+    const w = mount(FrontendTable, { props: { source: src, broker }, global: { stubs } })
+    const input = w.find('input[aria-label="启用前置 tcp://1.2.3.4:10211"]')
+      .element as HTMLInputElement
+    const label = input.closest('label')
+    expect(label?.classList.contains('ds-check--pending')).toBe(true)
+    expect(label?.classList.contains('ds-check--dense')).toBe(true)
+    expect(label?.classList.contains('front-table__check')).toBe(true)
+    expect(input.disabled).toBe(true)
+  })
+
+  it('失败/超时保持原值：请求未确认镜像不变、DOM 保持原值且无 pending 残留', async () => {
+    // store 的 runOp 在内部捕获失败（界面只看到镜像未更新）；这里模拟「请求已结束但镜像不变」
+    const store = useMarketSourcesStore()
+    vi.spyOn(store, 'setFrontendEnabled').mockResolvedValue()
+    const w = mount(FrontendTable, { props: { source: sourceWith(), broker }, global: { stubs } })
+    const box = w.find('input[aria-label="启用前置 tcp://1.2.3.4:10211"]')
+
+    await box.setValue(false)
+    await flushPromises()
+
+    expect((box.element as HTMLInputElement).checked).toBe(true)
+    expect(box.element.closest('label')?.classList.contains('ds-check--pending')).toBe(false)
+  })
+
   it('地址失焦且值改变时下发 editFrontend', async () => {
     const store = useMarketSourcesStore()
     const spy = vi.spyOn(store, 'editFrontend').mockResolvedValue()
