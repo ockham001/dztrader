@@ -133,3 +133,76 @@ describe('strategiesApi 保留配置端点（#1011，契约 rest §2.14）', () 
     expect((err as ApiError).body?.code).toBe('admin_required')
   })
 })
+
+// 路径浏览端点（#1379，契约 rest §2.14「路径浏览」/ ADR 0102）：
+// GET /api/strategies/path-browse?path=<绝对路径>（admin）；path 缺省 / 空串不带 query
+// （服务端把缺省 / 空串视为默认起点），path 原样编码（含 /、\、空格）。
+describe('strategiesApi 路径浏览端点（#1379，契约 rest §2.14「路径浏览」）', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    localStorage.clear()
+  })
+
+  function stubFetch(responseBody: unknown): ReturnType<typeof vi.fn> {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify(responseBody), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+    return fetchMock
+  }
+
+  const BROWSE = {
+    path: '/data/strategies',
+    parent: '/data',
+    roots: ['/'],
+    entries: [
+      { name: 'stg_demo', path: '/data/strategies/stg_demo', kind: 'dir' },
+      { name: 'stg_demo.py', path: '/data/strategies/stg_demo.py', kind: 'file' },
+    ],
+  }
+
+  it('pathBrowse() 无参打 GET /api/strategies/path-browse（不带 query）并透传响应', async () => {
+    const fetchMock = stubFetch(BROWSE)
+    await expect(strategiesApi.pathBrowse()).resolves.toEqual(BROWSE)
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/strategies/path-browse')
+    expect(((fetchMock.mock.calls[0][1] as RequestInit).method ?? 'GET')).toBe('GET')
+  })
+
+  it('pathBrowse 空串等价默认起点（不带 query）', async () => {
+    const fetchMock = stubFetch(BROWSE)
+    await strategiesApi.pathBrowse('')
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/strategies/path-browse')
+  })
+
+  it('pathBrowse(path) 对 path 做 query 编码（含 /、\\、空格）', async () => {
+    const fetchMock = stubFetch(BROWSE)
+    await expect(strategiesApi.pathBrowse('/data/strategies')).resolves.toEqual(BROWSE)
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/strategies/path-browse?path=%2Fdata%2Fstrategies')
+
+    await strategiesApi.pathBrowse('C:\\Program Files\\stg')
+    expect(fetchMock.mock.calls[1][0])
+      .toBe('/api/strategies/path-browse?path=C%3A%5CProgram+Files%5Cstg')
+  })
+
+  it('pathBrowse 失败透传 ApiError（403 admin_required / 404 file_not_found）', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: 'admin required', code: 'admin_required' }), {
+        status: 403,
+        headers: { 'Content-Type': 'application/json' },
+      }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: 'file not found', code: 'file_not_found' }), {
+        status: 404,
+        headers: { 'Content-Type': 'application/json' },
+      }))
+    vi.stubGlobal('fetch', fetchMock)
+    const forbidden = await strategiesApi.pathBrowse('/data').catch(e => e)
+    expect(forbidden).toBeInstanceOf(ApiError)
+    expect((forbidden as ApiError).status).toBe(403)
+    expect((forbidden as ApiError).body?.code).toBe('admin_required')
+    const missing = await strategiesApi.pathBrowse('/no/such').catch(e => e)
+    expect(missing).toBeInstanceOf(ApiError)
+    expect((missing as ApiError).status).toBe(404)
+    expect((missing as ApiError).body?.code).toBe('file_not_found')
+  })
+})

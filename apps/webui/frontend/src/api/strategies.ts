@@ -4,6 +4,7 @@ import type {
   StrategyFileKind, StrategyFileResponse, StrategyFileStatResponse, StrategyItem,
   StrategyConsoleInputBody, StrategyConsoleIoResponse,
   StrategyLogContentResponse, StrategyLogsResponse, StrategyPatchBody,
+  StrategyPathBrowseResponse,
   StrategyWorkspaceContentResponse, StrategyWorkspaceListResponse,
   StrategyWorkspaceAuditResponse,
   StrategyWorkspaceCreateBody, StrategyWorkspaceCreateResponse,
@@ -63,6 +64,7 @@ function strategyFilesQuery(
 // - PATCH  /api/strategies/{id}    admin：200 {ok:true} 只表示已写事件通道，生效以 WS process_config 全量为准
 // - POST   /api/strategies/{id}/start、POST .../stop、DELETE /api/strategies/{id}
 //          admin：200 {ok:true} 只表示已写事件通道，生效以 WS process_config / process_status 镜像为准
+// - GET    /api/strategies/path-browse?path=<绝对路径>                 admin：只读路径浏览（#1379）
 // - GET    /api/strategies/{id}/file?kind=entry_source|config|readme    admin：只读查看登记文件
 // - GET    /api/strategies/{id}/file/stat?kind=、/file/download?kind=      admin：旧快捷入口映射（#1313）
 // - GET    /api/strategies/{id}/files?path=&show_hidden=、/files/stat?path=、
@@ -84,6 +86,17 @@ export const strategiesApi = {
   list: async (): Promise<StrategyItem[]> => {
     const resp = await api.get<StrategyListResponse>('/api/strategies')
     return Array.isArray(resp?.items) ? resp.items : []
+  },
+  /**
+   * 只读路径浏览（#1379，契约 rest §2.14「路径浏览」/ ADR 0102；仅 admin）：
+   * GET /api/strategies/path-browse?path=<绝对路径>；path 缺省 / 空串不带 query
+   * （服务端视为默认起点：POSIX `/`，Windows 返回盘符列表）；path 原样编码（含 /、\、空格）。
+   */
+  pathBrowse: (path?: string) => {
+    const query = path === undefined || path === ''
+      ? ''
+      : `?${new URLSearchParams({ path }).toString()}`
+    return api.get<StrategyPathBrowseResponse>(`/api/strategies/path-browse${query}`)
   },
   create: (body: StrategyCreateBody) =>
     api.post<StrategyCreateResponse>('/api/strategies', body),

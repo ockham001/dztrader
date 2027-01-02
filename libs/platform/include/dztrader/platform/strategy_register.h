@@ -241,7 +241,8 @@ inline std::optional<std::string> validate_strategy_path_field(
 /// 注册策略条目的环境相关 predicate 与路径（master 用 registry、dzweb 用镜像预检）。
 struct StrategyEntryContext {
     std::function<bool(const std::string&)> md_source_registered;
-    std::filesystem::path configs_dir;  ///< 系统配置目录（paths::configs()）
+    /// 保留字段；注册 / 更新已不做路径内容校验（ADR 0102）。
+    std::filesystem::path configs_dir;
 };
 
 /// 策略注册条目校验结果。
@@ -269,8 +270,9 @@ inline StrategyEntryValidation strategy_entry_error(const char* code, std::strin
 /// 校验并补齐策略注册条目（契约 process `REQUEST_STRATEGY_REGISTER` / 契约 rest §2.14 POST）。
 /// 校验顺序：条目形状 → 禁止字段（name/kind/category/enabled/display_name）→ exe 形状
 /// （含绝对路径）→ 派生 ID 校验 → md_source → work_dir/args/env/restart 形状 →
-/// 入口存在且可执行 → md_source 已注册 → 显式 python → 可选路径合法性。重名检查由调用方
-/// 按 `result.name` 完成（master registry / dzweb 镜像）。
+/// 入口存在且可执行 → md_source 已注册 → 显式 python → 可选路径仅要求非空字符串
+/// （ADR 0102：不做路径内容校验）。重名检查由调用方按 `result.name` 完成（master registry /
+/// dzweb 镜像）。
 /// 策略 ID 与 kind 均由 `exe` 派生（不读取载荷中的手工字段）；返回的 `full_config` 为可交给
 /// validate_process_config_full/register_process 的全量条目（含派生 kind，不含 name）。
 inline StrategyEntryValidation validate_strategy_register_entry(const nlohmann::json& raw,
@@ -378,7 +380,7 @@ inline StrategyEntryValidation validate_strategy_register_entry(const nlohmann::
         }
         full["python"] = python;
     }
-    // 可选路径字段：非空字符串，且合法（不指向系统配置/系统配置目录/入口文件）。
+    // 可选路径字段：仅要求非空字符串（ADR 0102：不做路径内容校验）。
     for (const char* field : {"config_path", "readme_path", "logs_dir"}) {
         if (!raw.contains(field)) {
             continue;
@@ -388,9 +390,6 @@ inline StrategyEntryValidation validate_strategy_register_entry(const nlohmann::
                                                 std::string(field) + " must be a non-empty string");
         }
         const std::string value = raw[field].get<std::string>();
-        if (auto err = validate_strategy_path_field(field, value, work_dir, exe, ctx.configs_dir)) {
-            return detail::strategy_entry_error("invalid_strategy_entry", *err);
-        }
         full[field] = value;
     }
     // 全量角色最终校验（防御：汇编结果必须能直接进入 store/registry）。
@@ -404,8 +403,9 @@ inline StrategyEntryValidation validate_strategy_register_entry(const nlohmann::
 }
 
 /// 修改策略条目（SET_PROCESS_CONFIG）的业务校验（契约 process「策略字段细则」）：
-/// md_source 已注册、显式 python 存在且可执行、可选路径不指向系统配置/系统配置目录/入口文件。
-/// 格式校验已由 validate_process_config_patch 完成；本函数在合并后的全量上校验。
+/// md_source 已注册、显式 python 存在且可执行；可选路径字段仅要求非空字符串，不做路径
+/// 内容校验（ADR 0102）。格式校验已由 validate_process_config_patch 完成；本函数在合并后的
+/// 全量上校验。
 /// 返回错误消息或 nullopt（master 侧按四件套失败处理，不携带机器码）。
 inline std::optional<std::string> validate_strategy_patch_business(
     const nlohmann::json& merged, const nlohmann::json& patch, const StrategyEntryContext& ctx) {
@@ -419,26 +419,6 @@ inline std::optional<std::string> validate_strategy_patch_business(
         const std::string python = patch["python"].get<std::string>();
         if (!python.empty() && !is_executable_file(std::filesystem::path(python))) {
             return "python interpreter not executable: " + python;
-        }
-    }
-    const std::filesystem::path exe_path(merged.value("exe", std::string()));
-    const std::filesystem::path work_dir(merged.value("work_dir", std::string()));
-    // work_dir 改变会让既有相对路径改基准，需对合并后的全部路径字段重跑边界校验；
-    // 仅改路径字段时只校验本次出现的字段。
-    const bool work_dir_changed = patch.contains("work_dir");
-    for (const char* field : {"config_path", "readme_path", "logs_dir"}) {
-        const bool in_patch = patch.contains(field);
-        if (!work_dir_changed && !in_patch) {
-            continue;
-        }
-        const std::string value =
-            in_patch ? patch[field].get<std::string>() : merged.value(field, std::string());
-        if (value.empty()) {
-            continue;  // 缺省/空串 = 清除，无路径可校验
-        }
-        if (auto err =
-                validate_strategy_path_field(field, value, work_dir, exe_path, ctx.configs_dir)) {
-            return err;
         }
     }
     return std::nullopt;

@@ -21,6 +21,7 @@ import Modal from '@/components/shared/Modal.vue'
 import Icon from '@/components/shared/Icon.vue'
 import ColumnResizeHandle from '@/components/shared/ColumnResizeHandle.vue'
 import TableTextCell from '@/components/shared/TableTextCell.vue'
+import PathPicker from '@/components/strategy/PathPicker.vue'
 import StrategyConsoleSettings from '@/components/strategy/StrategyConsoleSettings.vue'
 import {
   COLUMN_WIDTH_OVERRIDE_MAX,
@@ -597,6 +598,62 @@ function openConsoleSettings(): void {
 function closeConsoleSettings(): void {
   consoleSettingsOpen.value = false
 }
+
+// ===== 路径字段浏览（#1379，契约 rest §2.14「路径选择器与路径字段浏览」/ §4；ADR 0102）=====
+// 添加 / 编辑表单的 6 个路径字段各带「浏览」按钮：入口 / Python / 配置 / 简介选文件，
+// 工作目录 / 日志目录选目录；选择器只 emit `select` 回填对应输入框（不自动提交、仍可手改），
+// 编辑态入口路径只读、其浏览按钮随字段禁用并给可见原因。
+type PathPickerTarget = 'add' | 'edit'
+type PathPickerField = 'exe' | 'work_dir' | 'python' | 'config_path' | 'readme_path' | 'logs_dir'
+
+const pathPickerOpen = ref(false)
+const pathPickerTarget = ref<PathPickerTarget | null>(null)
+const pathPickerField = ref<PathPickerField | null>(null)
+const pathPickerMode = ref<'file' | 'dir'>('file')
+const EDIT_EXE_BROWSE_REASON = '编辑态入口路径不可修改'
+
+const pathPickerInitialPath = computed(() => {
+  const field = pathPickerField.value
+  if (field === null) return ''
+  if (pathPickerTarget.value === 'add') return addForm.value[field]
+  if (pathPickerTarget.value === 'edit') return editForm.value[field]
+  return ''
+})
+
+function openPathPicker(
+  target: PathPickerTarget,
+  field: PathPickerField,
+  mode: 'file' | 'dir',
+): void {
+  // 被锁定（提交中 / 等待态）的表单不打开选择器；编辑态入口路径只读不可改
+  if (target === 'add') {
+    if (addLocked.value) return
+  } else if (editLocked.value) {
+    return
+  }
+  if (target === 'edit' && field === 'exe') return
+  pathPickerTarget.value = target
+  pathPickerField.value = field
+  pathPickerMode.value = mode
+  pathPickerOpen.value = true
+}
+
+function closePathPicker(): void {
+  pathPickerOpen.value = false
+  pathPickerTarget.value = null
+  pathPickerField.value = null
+}
+
+/** 选择器选中只回填对应输入框（不自动提交；输入框仍可手改）；关闭由 close 事件驱动 */
+function onPathPicked(path: string): void {
+  const field = pathPickerField.value
+  if (field === null) return
+  if (pathPickerTarget.value === 'add') {
+    addForm.value[field] = path
+  } else if (pathPickerTarget.value === 'edit') {
+    editForm.value[field] = path
+  }
+}
 </script>
 
 <template>
@@ -927,14 +984,26 @@ function closeConsoleSettings(): void {
         <div class="strategy-form__row">
           <label class="strategy-form__label" :for="fieldId('add-exe')">入口路径 *</label>
           <div class="strategy-form__control">
-            <div class="ds-input">
-              <input
-                :id="fieldId('add-exe')"
-                v-model="addForm.exe"
-                type="text"
-                placeholder="入口二进制或 .py 的绝对路径"
+            <div class="strategy-form__path">
+              <div class="ds-input strategy-form__input">
+                <input
+                  :id="fieldId('add-exe')"
+                  v-model="addForm.exe"
+                  type="text"
+                  placeholder="入口二进制或 .py 的绝对路径"
+                  :disabled="addLocked"
+                />
+              </div>
+              <button
+                type="button"
+                class="ds-btn ds-btn--secondary ds-btn--sm strategy-form__browse"
                 :disabled="addLocked"
-              />
+                data-test="add-exe-browse"
+                aria-label="浏览入口路径"
+                @click="openPathPicker('add', 'exe', 'file')"
+              >
+                浏览
+              </button>
             </div>
           </div>
         </div>
@@ -984,14 +1053,26 @@ function closeConsoleSettings(): void {
         <div class="strategy-form__row">
           <label class="strategy-form__label" :for="fieldId('add-work-dir')">工作目录</label>
           <div class="strategy-form__control">
-            <div class="ds-input">
-              <input
-                :id="fieldId('add-work-dir')"
-                v-model="addForm.work_dir"
-                type="text"
-                placeholder="缺省为入口所在目录"
+            <div class="strategy-form__path">
+              <div class="ds-input strategy-form__input">
+                <input
+                  :id="fieldId('add-work-dir')"
+                  v-model="addForm.work_dir"
+                  type="text"
+                  placeholder="缺省为入口所在目录"
+                  :disabled="addLocked"
+                />
+              </div>
+              <button
+                type="button"
+                class="ds-btn ds-btn--secondary ds-btn--sm strategy-form__browse"
                 :disabled="addLocked"
-              />
+                data-test="add-work-dir-browse"
+                aria-label="浏览工作目录"
+                @click="openPathPicker('add', 'work_dir', 'dir')"
+              >
+                浏览
+              </button>
             </div>
           </div>
         </div>
@@ -1088,57 +1169,105 @@ function closeConsoleSettings(): void {
         <div v-if="addIsPython" class="strategy-form__row">
           <label class="strategy-form__label" :for="fieldId('add-python')">Python 解释器</label>
           <div class="strategy-form__control">
-            <div class="ds-input">
-              <input
-                :id="fieldId('add-python')"
-                v-model="addForm.python"
-                type="text"
-                placeholder="留空表示自动解析"
+            <div class="strategy-form__path">
+              <div class="ds-input strategy-form__input">
+                <input
+                  :id="fieldId('add-python')"
+                  v-model="addForm.python"
+                  type="text"
+                  placeholder="留空表示自动解析"
+                  :disabled="addLocked"
+                  data-test="add-python"
+                />
+              </div>
+              <button
+                type="button"
+                class="ds-btn ds-btn--secondary ds-btn--sm strategy-form__browse"
                 :disabled="addLocked"
-                data-test="add-python"
-              />
+                data-test="add-python-browse"
+                aria-label="浏览 Python 解释器"
+                @click="openPathPicker('add', 'python', 'file')"
+              >
+                浏览
+              </button>
             </div>
           </div>
         </div>
         <div class="strategy-form__row">
           <label class="strategy-form__label" :for="fieldId('add-config-path')">配置文件路径</label>
           <div class="strategy-form__control">
-            <div class="ds-input">
-              <input
-                :id="fieldId('add-config-path')"
-                v-model="addForm.config_path"
-                type="text"
-                placeholder="可选；留空表示不登记"
+            <div class="strategy-form__path">
+              <div class="ds-input strategy-form__input">
+                <input
+                  :id="fieldId('add-config-path')"
+                  v-model="addForm.config_path"
+                  type="text"
+                  placeholder="可选；留空表示不登记"
+                  :disabled="addLocked"
+                />
+              </div>
+              <button
+                type="button"
+                class="ds-btn ds-btn--secondary ds-btn--sm strategy-form__browse"
                 :disabled="addLocked"
-              />
+                data-test="add-config-path-browse"
+                aria-label="浏览配置文件路径"
+                @click="openPathPicker('add', 'config_path', 'file')"
+              >
+                浏览
+              </button>
             </div>
           </div>
         </div>
         <div class="strategy-form__row">
           <label class="strategy-form__label" :for="fieldId('add-readme-path')">简介文件路径</label>
           <div class="strategy-form__control">
-            <div class="ds-input">
-              <input
-                :id="fieldId('add-readme-path')"
-                v-model="addForm.readme_path"
-                type="text"
-                placeholder="可选；留空表示不登记"
+            <div class="strategy-form__path">
+              <div class="ds-input strategy-form__input">
+                <input
+                  :id="fieldId('add-readme-path')"
+                  v-model="addForm.readme_path"
+                  type="text"
+                  placeholder="可选；留空表示不登记"
+                  :disabled="addLocked"
+                />
+              </div>
+              <button
+                type="button"
+                class="ds-btn ds-btn--secondary ds-btn--sm strategy-form__browse"
                 :disabled="addLocked"
-              />
+                data-test="add-readme-path-browse"
+                aria-label="浏览简介文件路径"
+                @click="openPathPicker('add', 'readme_path', 'file')"
+              >
+                浏览
+              </button>
             </div>
           </div>
         </div>
         <div class="strategy-form__row">
           <label class="strategy-form__label" :for="fieldId('add-logs-dir')">日志目录</label>
           <div class="strategy-form__control">
-            <div class="ds-input">
-              <input
-                :id="fieldId('add-logs-dir')"
-                v-model="addForm.logs_dir"
-                type="text"
-                placeholder="可选；留空表示不登记"
+            <div class="strategy-form__path">
+              <div class="ds-input strategy-form__input">
+                <input
+                  :id="fieldId('add-logs-dir')"
+                  v-model="addForm.logs_dir"
+                  type="text"
+                  placeholder="可选；留空表示不登记"
+                  :disabled="addLocked"
+                />
+              </div>
+              <button
+                type="button"
+                class="ds-btn ds-btn--secondary ds-btn--sm strategy-form__browse"
                 :disabled="addLocked"
-              />
+                data-test="add-logs-dir-browse"
+                aria-label="浏览日志目录"
+                @click="openPathPicker('add', 'logs_dir', 'dir')"
+              >
+                浏览
+              </button>
             </div>
           </div>
         </div>
@@ -1208,9 +1337,29 @@ function closeConsoleSettings(): void {
         <div class="strategy-form__row">
           <label class="strategy-form__label" :for="fieldId('edit-exe')">入口路径</label>
           <div class="strategy-form__control">
-            <div class="ds-input is-disabled">
-              <input :id="fieldId('edit-exe')" :value="editTarget.exe" type="text" disabled />
+            <div class="strategy-form__path">
+              <div class="ds-input is-disabled strategy-form__input">
+                <input :id="fieldId('edit-exe')" :value="editTarget.exe" type="text" disabled />
+              </div>
+              <button
+                type="button"
+                class="ds-btn ds-btn--secondary ds-btn--sm strategy-form__browse"
+                disabled
+                data-test="edit-exe-browse"
+                aria-label="浏览入口路径"
+                :title="EDIT_EXE_BROWSE_REASON"
+                :aria-describedby="fieldId('edit-exe-browse-reason')"
+              >
+                浏览
+              </button>
             </div>
+            <p
+              :id="fieldId('edit-exe-browse-reason')"
+              class="strategy-form__hint"
+              data-test="edit-exe-browse-reason"
+            >
+              {{ EDIT_EXE_BROWSE_REASON }}
+            </p>
           </div>
         </div>
         <div class="strategy-form__row">
@@ -1255,13 +1404,25 @@ function closeConsoleSettings(): void {
         <div class="strategy-form__row">
           <label class="strategy-form__label" :for="fieldId('edit-work-dir')">工作目录</label>
           <div class="strategy-form__control">
-            <div class="ds-input">
-              <input
-                :id="fieldId('edit-work-dir')"
-                v-model="editForm.work_dir"
-                type="text"
+            <div class="strategy-form__path">
+              <div class="ds-input strategy-form__input">
+                <input
+                  :id="fieldId('edit-work-dir')"
+                  v-model="editForm.work_dir"
+                  type="text"
+                  :disabled="editLocked"
+                />
+              </div>
+              <button
+                type="button"
+                class="ds-btn ds-btn--secondary ds-btn--sm strategy-form__browse"
                 :disabled="editLocked"
-              />
+                data-test="edit-work-dir-browse"
+                aria-label="浏览工作目录"
+                @click="openPathPicker('edit', 'work_dir', 'dir')"
+              >
+                浏览
+              </button>
             </div>
           </div>
         </div>
@@ -1356,14 +1517,26 @@ function closeConsoleSettings(): void {
         <div v-if="editTarget.kind === 'python'" class="strategy-form__row">
           <label class="strategy-form__label" :for="fieldId('edit-python')">Python 解释器</label>
           <div class="strategy-form__control">
-            <div class="ds-input">
-              <input
-                :id="fieldId('edit-python')"
-                v-model="editForm.python"
-                type="text"
+            <div class="strategy-form__path">
+              <div class="ds-input strategy-form__input">
+                <input
+                  :id="fieldId('edit-python')"
+                  v-model="editForm.python"
+                  type="text"
+                  :disabled="editLocked"
+                  data-test="edit-python"
+                />
+              </div>
+              <button
+                type="button"
+                class="ds-btn ds-btn--secondary ds-btn--sm strategy-form__browse"
                 :disabled="editLocked"
-                data-test="edit-python"
-              />
+                data-test="edit-python-browse"
+                aria-label="浏览 Python 解释器"
+                @click="openPathPicker('edit', 'python', 'file')"
+              >
+                浏览
+              </button>
             </div>
             <p class="strategy-form__hint">留空表示清除显式解释器（自动解析）</p>
           </div>
@@ -1371,13 +1544,25 @@ function closeConsoleSettings(): void {
         <div class="strategy-form__row">
           <label class="strategy-form__label" :for="fieldId('edit-config-path')">配置文件路径</label>
           <div class="strategy-form__control">
-            <div class="ds-input">
-              <input
-                :id="fieldId('edit-config-path')"
-                v-model="editForm.config_path"
-                type="text"
+            <div class="strategy-form__path">
+              <div class="ds-input strategy-form__input">
+                <input
+                  :id="fieldId('edit-config-path')"
+                  v-model="editForm.config_path"
+                  type="text"
+                  :disabled="editLocked"
+                />
+              </div>
+              <button
+                type="button"
+                class="ds-btn ds-btn--secondary ds-btn--sm strategy-form__browse"
                 :disabled="editLocked"
-              />
+                data-test="edit-config-path-browse"
+                aria-label="浏览配置文件路径"
+                @click="openPathPicker('edit', 'config_path', 'file')"
+              >
+                浏览
+              </button>
             </div>
             <p class="strategy-form__hint">留空表示清除</p>
           </div>
@@ -1385,13 +1570,25 @@ function closeConsoleSettings(): void {
         <div class="strategy-form__row">
           <label class="strategy-form__label" :for="fieldId('edit-readme-path')">简介文件路径</label>
           <div class="strategy-form__control">
-            <div class="ds-input">
-              <input
-                :id="fieldId('edit-readme-path')"
-                v-model="editForm.readme_path"
-                type="text"
+            <div class="strategy-form__path">
+              <div class="ds-input strategy-form__input">
+                <input
+                  :id="fieldId('edit-readme-path')"
+                  v-model="editForm.readme_path"
+                  type="text"
+                  :disabled="editLocked"
+                />
+              </div>
+              <button
+                type="button"
+                class="ds-btn ds-btn--secondary ds-btn--sm strategy-form__browse"
                 :disabled="editLocked"
-              />
+                data-test="edit-readme-path-browse"
+                aria-label="浏览简介文件路径"
+                @click="openPathPicker('edit', 'readme_path', 'file')"
+              >
+                浏览
+              </button>
             </div>
             <p class="strategy-form__hint">留空表示清除</p>
           </div>
@@ -1399,13 +1596,25 @@ function closeConsoleSettings(): void {
         <div class="strategy-form__row">
           <label class="strategy-form__label" :for="fieldId('edit-logs-dir')">日志目录</label>
           <div class="strategy-form__control">
-            <div class="ds-input">
-              <input
-                :id="fieldId('edit-logs-dir')"
-                v-model="editForm.logs_dir"
-                type="text"
+            <div class="strategy-form__path">
+              <div class="ds-input strategy-form__input">
+                <input
+                  :id="fieldId('edit-logs-dir')"
+                  v-model="editForm.logs_dir"
+                  type="text"
+                  :disabled="editLocked"
+                />
+              </div>
+              <button
+                type="button"
+                class="ds-btn ds-btn--secondary ds-btn--sm strategy-form__browse"
                 :disabled="editLocked"
-              />
+                data-test="edit-logs-dir-browse"
+                aria-label="浏览日志目录"
+                @click="openPathPicker('edit', 'logs_dir', 'dir')"
+              >
+                浏览
+              </button>
             </div>
             <p class="strategy-form__hint">留空表示清除</p>
           </div>
@@ -1480,6 +1689,16 @@ function closeConsoleSettings(): void {
     >
       <StrategyConsoleSettings />
     </Modal>
+
+    <!-- ===== 共享路径选择器（#1379：只读浏览服务器路径；选中只回填对应输入框、不自动提交）===== -->
+    <PathPicker
+      :open="pathPickerOpen"
+      :mode="pathPickerMode"
+      :initial-path="pathPickerInitialPath"
+      data-test="strategy-path-picker"
+      @select="onPathPicked"
+      @close="closePathPicker"
+    />
 
   </div>
 </template>
@@ -1643,6 +1862,24 @@ function closeConsoleSettings(): void {
   color: var(--text-tertiary);
   font-size: var(--body-sm-font-size);
   line-height: var(--body-sm-line-height);
+}
+
+/* #1379：路径字段输入框与「浏览」按钮并排；窄屏允许换行，触屏 44px 由共享 .ds-btn 规则覆盖 */
+.strategy-form__path {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--spacer-8);
+  min-width: 0;
+}
+
+.strategy-form__input {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
+.strategy-form__browse {
+  flex: 0 0 auto;
 }
 
 @media (max-width: 767.98px) {
