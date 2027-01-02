@@ -97,6 +97,13 @@ describe('LogsView', () => {
     const store = useLogsStore()
     const w = mount(LogsView, { global: { stubs: sharedStubs } })
     await flushPromises()
+    // #1378：页签迁到共享 Tabs（按钮组 role=group + aria-pressed）
+    const tabsRoot = w.find('.log-browser__tabs')
+    expect(tabsRoot.attributes('role')).toBe('group')
+    expect(tabsRoot.attributes('aria-label')).toBe('日志浏览视图')
+    expect(tabsRoot.findAll('.ds-tab')).toHaveLength(2)
+    expect(tabsRoot.find('.ds-tab.is-active').text().trim()).toBe('查看')
+    expect(tabsRoot.find('.ds-tab[aria-pressed="true"]').text().trim()).toBe('查看')
     const analysisTab = w.findAll('button').find(b => b.text().trim() === '分析')
     await analysisTab!.trigger('click')
     expect(store.browserTab).toBe('analysis')

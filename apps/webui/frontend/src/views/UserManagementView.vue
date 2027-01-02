@@ -2,6 +2,7 @@
 import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import Icon from '@/components/shared/Icon.vue'
 import Modal from '@/components/shared/Modal.vue'
+import Tabs from '@/components/shared/Tabs.vue'
 import Dropdown from '@/components/shared/Dropdown.vue'
 import SyncSwitch from '@/components/shared/SyncSwitch.vue'
 import SyncSelect from '@/components/shared/SyncSelect.vue'
@@ -91,6 +92,16 @@ const filteredUsers = computed<UserView[]>(() => {
 
 // Blacklist/whitelist tab
 const bwTab = ref<'black' | 'white'>('black')
+
+/** 名单页签项（#1378）：共享 Tabs；计数徽标用共享 .ds-tab__count（不承载状态色） */
+const BW_TAB_ITEMS = computed<ReadonlyArray<{
+  value: 'black' | 'white'
+  label: string
+  count: string | number
+}>>(() => [
+  { value: 'black', label: '黑名单', count: store.blacklistCount },
+  { value: 'white', label: '白名单', count: store.whitelistCount },
+])
 
 const accessModeItems: SelectItem[] = [
   { value: 'auto', label: '自适应防护' },
@@ -897,14 +908,12 @@ onUnmounted(() => {
           </div>
 
           <!-- Tabs -->
-          <div class="ds-tabs um-tabs">
-            <button class="ds-tab" :class="{ 'is-active': bwTab === 'black' }" type="button" @click="bwTab = 'black'">
-              黑名单 <span class="ds-tag um-tag-count" :class="{ 'ds-tag--danger': true }">{{ store.blacklistCount }}</span>
-            </button>
-            <button class="ds-tab" :class="{ 'is-active': bwTab === 'white' }" type="button" @click="bwTab = 'white'">
-              白名单 <span class="ds-tag um-tag-count">{{ store.whitelistCount }}</span>
-            </button>
-          </div>
+          <Tabs
+            v-model="bwTab"
+            :items="BW_TAB_ITEMS"
+            label="IP 名单"
+            class="um-tabs"
+          />
 
           <!-- IP input + reason + add button -->
           <div class="filter-bar">
@@ -1815,13 +1824,9 @@ onUnmounted(() => {
   color: var(--text-secondary);
 }
 
-/* Tabs 下间距与 tab 内计数标签 */
+/* Tabs 下间距（计数徽标改用共享 .ds-tab__count，#1378） */
 .um-tabs {
   margin-bottom: var(--spacer-16);
-}
-
-.um-tag-count {
-  margin-left: var(--spacer-6);
 }
 
 /* 不参与伸缩的按钮（黑白名单添加） */

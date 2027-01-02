@@ -246,6 +246,7 @@ const REQUIRED_TOUCH_SELECTORS = [
   '[tabindex="0"]',
   '.ds-btn',
   '.ds-tab',
+  '.ds-segmented__item',
   '.ds-menu__item',
   '.ds-dropdown__trigger',
   '.ds-dropdown__item',

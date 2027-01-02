@@ -2038,8 +2038,11 @@ onBeforeUnmount(() => {
   color: var(--text-brand);
 }
 
-.strategy-file-workspace__tab:hover {
-  color: var(--text-default);
+/* #1378：hover 仅细指针设备生效，防触摸粘滞 */
+@media (hover: hover) {
+  .strategy-file-workspace__tab:hover {
+    color: var(--text-default);
+  }
 }
 
 .strategy-file-workspace__tab:focus-visible,
@@ -2064,9 +2067,12 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 
-.strategy-file-workspace__tab-close:hover {
-  background: var(--bg-overlay-l2);
-  color: var(--text-default);
+/* #1378：hover 仅细指针设备生效，防触摸粘滞 */
+@media (hover: hover) {
+  .strategy-file-workspace__tab-close:hover {
+    background: var(--bg-overlay-l2);
+    color: var(--text-default);
+  }
 }
 
 .strategy-file-workspace__panels {
@@ -2220,5 +2226,17 @@ onBeforeUnmount(() => {
   display: flex;
   flex-wrap: wrap;
   gap: var(--spacer-6);
+}
+
+/* #1378：工作区文件页签条触屏 44px 命中区（桌面几何不变） */
+@media (pointer: coarse) {
+  .strategy-file-workspace__tab {
+    min-height: 44px;
+  }
+
+  .strategy-file-workspace__tab-close {
+    min-width: 44px;
+    min-height: 44px;
+  }
 }
 </style>

@@ -4,6 +4,7 @@ import { onBeforeRouteLeave, type NavigationGuardNext, type Router } from 'vue-r
 import ColumnResizeHandle from '@/components/shared/ColumnResizeHandle.vue'
 import Icon from '@/components/shared/Icon.vue'
 import Modal from '@/components/shared/Modal.vue'
+import SegmentedControl from '@/components/shared/SegmentedControl.vue'
 import SyncSwitch from '@/components/shared/SyncSwitch.vue'
 import TableTextCell from '@/components/shared/TableTextCell.vue'
 import SysmonConfigTab from '@/components/sysmon/SysmonConfigTab.vue'
@@ -157,6 +158,17 @@ const trend = useSysmonTrendStore()
 
 /** 视图模式：实时（默认） / 历史 / 配置（#81 展示生效配置 + admin 编辑） */
 const viewMode = ref<'realtime' | 'history' | 'config'>('realtime')
+
+/** 视图切换选项（#1378）：共享 SegmentedControl（按钮组 role=group + aria-pressed，不伪造 ARIA tabs） */
+const VIEW_MODE_OPTIONS: ReadonlyArray<{
+  value: 'realtime' | 'history' | 'config'
+  label: string
+  dataTest: string
+}> = [
+  { value: 'realtime', label: '实时', dataTest: 'monitor-tab-realtime' },
+  { value: 'history', label: '历史', dataTest: 'monitor-tab-history' },
+  { value: 'config', label: '配置', dataTest: 'monitor-tab-config' },
+]
 
 // ---- 停推判定的「此刻」（#371）：停推时没有任何事件到达，时长必须自己走秒 ----
 // 本页靠 WS 推送驱动（契约 sysmon §4），一帧都不来的时候没有回调可用；「快照已停 N 秒」
@@ -1192,38 +1204,20 @@ const cpuTrendAriaLabel = computed(() => {
           </p>
         </div>
       </header>
-      <!-- 视图切换是分段按钮组，不是 ARIA tabs（#323）：先前声明了 role=tablist/tab 却没有
-           tabpanel、aria-controls、方向键与 roving tabindex——读屏按 tabs 报语义、键盘却按按钮走，
-           比不做更糟。这里退回普通按钮组，与 LogsView / SettingsView / TradingDataView 一致：
-           不声明 ARIA tabs 角色（沿用 ds-btn 分段样式，不是 .ds-tab 类）。选中态用 aria-pressed
-           ——切换按钮的推荐形态，且不引入「当前项」这种导航语义：本控件切的是同一页内的视图来源，
-           不是跳转目的地（aria-pressed 只宣称「按下」这一个事实，不宣称与面板的关联）。 -->
-      <div class="monitor-view__view-switch" data-test="monitor-view-switch">
-        <button
-          class="ds-btn ds-btn--sm"
-          :class="viewMode === 'realtime' ? 'ds-btn--primary' : 'ds-btn--secondary'"
-          type="button"
-          :aria-pressed="viewMode === 'realtime'"
-          data-test="monitor-tab-realtime"
-          @click="viewMode = 'realtime'"
-        >实时</button>
-        <button
-          class="ds-btn ds-btn--sm"
-          :class="viewMode === 'history' ? 'ds-btn--primary' : 'ds-btn--secondary'"
-          type="button"
-          :aria-pressed="viewMode === 'history'"
-          data-test="monitor-tab-history"
-          @click="viewMode = 'history'"
-        >历史</button>
-        <button
-          class="ds-btn ds-btn--sm"
-          :class="viewMode === 'config' ? 'ds-btn--primary' : 'ds-btn--secondary'"
-          type="button"
-          :aria-pressed="viewMode === 'config'"
-          data-test="monitor-tab-config"
-          @click="viewMode = 'config'"
-        >配置</button>
-      </div>
+      <!-- 视图切换是分段按钮组，不是 ARIA tabs（#323），#1378 起迁到共享 SegmentedControl：
+           先前声明了 role=tablist/tab 却没有 tabpanel、aria-controls、方向键与 roving tabindex——
+           读屏按 tabs 报语义、键盘却按按钮走，比不做更糟。共享组件退回普通按钮组（role=group +
+           aria-pressed），与 LogsView / SettingsView / TradingDataView 一致：不声明 ARIA tabs 角色。
+           选中态用 aria-pressed——切换按钮的推荐形态，且不引入「当前项」这种导航语义：本控件切的是
+           同一页内的视图来源，不是跳转目的地（aria-pressed 只宣称「按下」这一个事实，不宣称与面板的
+           关联）。组级布局与窄屏 sticky 由本地 `.monitor-view__view-switch` hook 承载。 -->
+      <SegmentedControl
+        v-model="viewMode"
+        :options="VIEW_MODE_OPTIONS"
+        label="监控视图"
+        class="monitor-view__view-switch"
+        data-test="monitor-view-switch"
+      />
     </div>
 
     <!-- 主机条（#430）：页头下方的一条通栏信息条，取代原先浮在标题行中间的主机卡。

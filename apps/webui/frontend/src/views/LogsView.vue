@@ -6,12 +6,19 @@ import { formatBytes } from '@/composables/format'
 import { useWebSocket } from '@/composables/wsClient'
 import Dropdown from '@/components/shared/Dropdown.vue'
 import DatePicker from '@/components/shared/DatePicker.vue'
+import Tabs from '@/components/shared/Tabs.vue'
 import LogViewerTab from '@/components/logs/LogViewerTab.vue'
 import LogAnalysisTab from '@/components/logs/LogAnalysisTab.vue'
 
 const store = useLogsStore()
 const system = useSystemStore()
 const ws = useWebSocket()
+
+/** 日志浏览视图页签（#1378）：共享 Tabs */
+const BROWSER_TAB_ITEMS: ReadonlyArray<{ value: 'viewer' | 'analysis'; label: string }> = [
+  { value: 'viewer', label: '查看' },
+  { value: 'analysis', label: '分析' },
+]
 
 const logBrowserEl = ref<HTMLElement | null>(null)
 const sidebarFlex = ref(240)
@@ -161,10 +168,12 @@ onUnmounted(() => {
       <div class="ds-card">
         <div class="log-browser__header">
           <div class="ds-card__title log-browser__title">日志浏览器</div>
-          <div class="ds-tabs log-browser__tabs">
-            <button class="ds-tab" :class="{ 'is-active': store.browserTab === 'viewer' }" type="button" @click="store.browserTab = 'viewer'">查看</button>
-            <button class="ds-tab" :class="{ 'is-active': store.browserTab === 'analysis' }" type="button" @click="store.browserTab = 'analysis'">分析</button>
-          </div>
+          <Tabs
+            v-model="store.browserTab"
+            :items="BROWSER_TAB_ITEMS"
+            label="日志浏览视图"
+            class="log-browser__tabs"
+          />
         </div>
         <div ref="logBrowserEl" class="log-browser" :style="{ '--log-browser-sidebar-width': `${sidebarFlex}px` }">
           <div class="log-browser__sidebar">

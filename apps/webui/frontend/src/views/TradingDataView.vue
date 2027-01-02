@@ -32,6 +32,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import type { Component } from 'vue'
 import Icon from '@/components/shared/Icon.vue'
+import Tabs from '@/components/shared/Tabs.vue'
 import FundsTab from '@/components/trading/FundsTab.vue'
 import OrdersTab from '@/components/trading/OrdersTab.vue'
 import PositionsTab from '@/components/trading/PositionsTab.vue'
@@ -290,6 +291,11 @@ const TAB_DEFS = computed<TradingDataTabDef[]>(() => [
 /** 当前 tab（委托默认，design §4.1） */
 const tab = ref<string>('orders')
 
+/** 页签选项（#1378）：由 TAB_DEFS 派生，供共享 Tabs 使用；面板循环仍读 TAB_DEFS */
+const TAB_OPTIONS = computed<ReadonlyArray<{ value: string; label: string; dataTest: string }>>(() => (
+  TAB_DEFS.value.map(item => ({ value: item.key, label: item.label, dataTest: item.dataTest }))
+))
+
 /** 重连数据面恢复注销函数（#1235：离开页面后不再触发历史刷新） */
 let disposeHistoryRecovery: (() => void) | null = null
 
@@ -380,17 +386,12 @@ onBeforeUnmount(() => {
       <!-- 统计是「当前交易日 + 全部在线账户」口径（无 date 参数）：只在今日显示 -->
       <StatsBar v-if="statsVisible" class="trading-data-view__stats" />
 
-      <div class="ds-tabs trading-data-view__tabs">
-        <button
-          v-for="item in TAB_DEFS"
-          :key="item.key"
-          class="ds-tab"
-          :class="{ 'is-active': tab === item.key }"
-          type="button"
-          :data-test="item.dataTest"
-          @click="tab = item.key"
-        >{{ item.label }}</button>
-      </div>
+      <Tabs
+        v-model="tab"
+        :items="TAB_OPTIONS"
+        label="交易数据分区"
+        class="trading-data-view__tabs"
+      />
 
       <div class="trading-data-view__body">
         <div

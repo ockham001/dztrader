@@ -1752,6 +1752,12 @@ describe('MonitorView 视图切换语义（#323：分段按钮组，不是 ARIA 
     expect(switchEl.find('[aria-controls]').exists()).toBe(false)
     expect(switchEl.find('[aria-selected]').exists()).toBe(false)
 
+    // #1378：迁到共享 SegmentedControl（按钮组 role=group + aria-pressed，不伪造 tabs）
+    expect(switchEl.attributes('role')).toBe('group')
+    expect(switchEl.attributes('aria-label')).toBe('监控视图')
+    expect(switchEl.findAll('.ds-segmented__item')).toHaveLength(3)
+    expect(switchEl.find('.ds-btn').exists()).toBe(false)
+
     // 「可访问名称 + button 角色 + pressed 状态」三件套（不只断 DOM 结构）
     const NAMES: Record<string, string> = { realtime: '实时', history: '历史', config: '配置' }
     for (const mode of ['realtime', 'history', 'config']) {

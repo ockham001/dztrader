@@ -124,6 +124,10 @@ describe('TdAccountPasswordDialog · 表单语义与基本校验', () => {
     expect(bodyDom().find('[data-test="td-password-account"]').text()).toContain('主账户')
     expect(bodyDom().find('[data-test="td-password-type-U"]').attributes('aria-pressed')).toBe('true')
     expect(bodyDom().find('[data-test="td-password-type-A"]').attributes('aria-pressed')).toBe('false')
+    // #1378：密码类型组迁到共享 SegmentedControl（role=group + .ds-segmented__item）
+    const typeGroup = bodyDom().find('[role="group"][aria-label="密码类型"]')
+    expect(typeGroup.exists(), '密码类型组缺少 role=group + aria-label').toBe(true)
+    expect(typeGroup.findAll('.ds-segmented__item')).toHaveLength(2)
     expect(bodyDom().find('[data-test="td-password-currency"]').exists()).toBe(false)
 
     const oldInput = bodyDom().find('[data-test="td-password-old"]')
