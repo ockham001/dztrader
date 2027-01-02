@@ -16,8 +16,9 @@ npm 提升到 `node_modules`，未在 `apps/webui/frontend/package.json` 的 `de
 - 扫描 `apps/webui/frontend/src/**/*.{ts,tsx,js,mjs,vue}`：
   - 静态 import：`import ... from '...'`、`import type ... from '...'`、副作用
     `import '...'`，以及构成同一静态依赖的 `export ... from '...'`；
-  - 动态 import：`import('...')`（只认字符串字面量实参；变量实参静态不可判定，跳过）；
-  - CommonJS `require('...')`（同样是字符串字面量实参）。
+  - 动态 import：`import('...')`（只认单个字符串字面量实参；变量实参 / 字符串拼接
+    静态不可判定，跳过）；模板字符串 `${...}` 插值内的代码按同一口径递归扫描；
+  - CommonJS `require('...')`（同上；模板插值内的 `require()` 也扫）。
 - 忽略：相对路径（`.` 开头）、`@/` 别名、`node:` 内建（及任何 `scheme:` 形态）、
   `/` 开头的绝对资源、`#` 开头的 package imports 内部别名。
 - 按**包名**比对：`specifier` 去掉子路径（`echarts/core` → `echarts`，
@@ -29,7 +30,9 @@ npm 提升到 `node_modules`，未在 `apps/webui/frontend/package.json` 的 `de
   （与 `npm` 的 direct dependency 语义一致；测试文件 import 的 `vitest` /
   `@vue/test-utils` 在 devDependencies 中，同样通过。）
 - `.vue` 只扫描 `<script>` 块（块内的注释/字符串交给 JS 词法扫描）；`<template>` /
-  `<style>` 文本不参与扫描，避免把模板文案里的 `import` 当依赖。行号是文件绝对行号。
+  `<style>` 文本不参与扫描，避免把模板文案里的 `import` 当依赖。SFC 块匹配前先把
+  HTML 注释 `<!-- ... -->` 按同长度抹平（保留换行），避免模板注释里的 `<template>` /
+  `<style>` 字样破坏嵌套块深度配对、静默丢掉后面的 `<script>` 块。行号是文件绝对行号。
 - 注释、字符串、模板字符串、正则字面量里的 `import` / `require` 字样**不计**——
   #1373 同类误报形状如 `/** 响应：200 {"from","to"} */`、测试断言里的
   `"import('@codemirror/lang-python')"` 字符串。
@@ -350,7 +353,6 @@ def _scan_clause_for_from(
     index = start
     depth = 0
     seen_close = False
-    star_clause = False
     while index < length:
         index = _skip_ws_comments(text, index)
         if index >= length:
@@ -382,7 +384,6 @@ def _scan_clause_for_from(
                 seen_close = True
             continue
         if char == "*":
-            star_clause = True
             index += 1
             continue
         if char == ",":
@@ -399,13 +400,16 @@ def _scan_clause_for_from(
                     return True, after
                 return False, end
             index = end
-            if star_clause and depth == 0 and word == "as":
-                # `export * as ns from 'pkg'` / `import * as ns from 'pkg'`：继续吃标识符。
-                continue
             continue
         # 其它字符（`;` `=` `(` `)` 字符串等）说明不是可识别的 from 子句，交回主扫描。
         return False, index
     return False, index
+
+
+def _call_tail_ok(text: str, after_string: int) -> bool:
+    """字符串字面量实参之后必须是调用收尾（`)` 或可选实参 `,`），排除 `'a' + 'b'` 拼接。"""
+    tail = _skip_ws_comments(text, after_string)
+    return tail >= len(text) or text[tail] in "),"
 
 
 def _try_import(text: str, after_word: int, add) -> int:
@@ -423,7 +427,8 @@ def _try_import(text: str, after_word: int, add) -> int:
         arg = _skip_ws_comments(text, index + 1)
         if arg < length and text[arg] in "'\"":
             spec, after = _string_content(text, arg)
-            add(arg, spec)
+            if _call_tail_ok(text, after):
+                add(arg, spec)
             return after
         # 非字面量实参（变量/拼接）：静态不可判定，跳过 `(` 后继续扫其余代码。
         return index + 1
@@ -454,29 +459,46 @@ def _try_export(text: str, after_word: int, add) -> int:
     return after_word
 
 
-def scan_specifiers(text: str, line_of) -> list[ImportSpec]:
-    """从 JS/TS 代码文本里抽取静态 import / 动态 import() / require() / 再导出说明符。"""
-    specs: list[ImportSpec] = []
-    length = len(text)
+def _template_expr_ranges(
+    text: str, start: int, limit: int
+) -> tuple[list[tuple[int, int]], int]:
+    """模板字符串 `${...}` 插值的内容区间（不含 `${` 与 `}`）及模板结束后的位置。"""
+    ranges: list[tuple[int, int]] = []
+    index = start + 1
+    while index < limit:
+        char = text[index]
+        if char == "\\":
+            index += 2
+            continue
+        if char == "`":
+            return ranges, index + 1
+        if char == "$" and index + 1 < limit and text[index + 1] == "{":
+            after = _skip_braced(text, index + 2)
+            expr_end = after - 1 if after > index + 2 else after
+            ranges.append((index + 2, expr_end))
+            index = after
+            continue
+        index += 1
+    return ranges, limit
 
-    def add(position: int, specifier: str) -> None:
-        specs.append(ImportSpec(specifier, line_of(position)))
 
-    index = 0
+def _scan_range(text: str, start: int, limit: int, add) -> None:
+    """扫描 [start, limit) 内的 JS/TS 代码；模板 `${...}` 插值递归扫描。"""
+    index = start
     prev_char: str | None = None
     prev_word: str | None = None
-    while index < length:
+    while index < limit:
         char = text[index]
         if char in " \t\r\n\f\v":
             index += 1
             continue
-        if char == "/" and index + 1 < length and text[index + 1] == "/":
+        if char == "/" and index + 1 < limit and text[index + 1] == "/":
             newline = text.find("\n", index + 2)
-            index = length if newline < 0 else newline + 1
+            index = limit if newline < 0 else min(newline + 1, limit)
             continue
-        if char == "/" and index + 1 < length and text[index + 1] == "*":
+        if char == "/" and index + 1 < limit and text[index + 1] == "*":
             end = text.find("*/", index + 2)
-            index = length if end < 0 else end + 2
+            index = limit if end < 0 else min(end + 2, limit)
             continue
         if char in "'\"":
             index = _consume_string(text, index)
@@ -484,7 +506,11 @@ def scan_specifiers(text: str, line_of) -> list[ImportSpec]:
             prev_word = None
             continue
         if char == "`":
-            index = _skip_template(text, index)
+            expr_ranges, after = _template_expr_ranges(text, index, limit)
+            for expr_start, expr_end in expr_ranges:
+                if expr_end > expr_start:
+                    _scan_range(text, expr_start, expr_end, add)
+            index = after
             prev_char = "`"
             prev_word = None
             continue
@@ -494,13 +520,15 @@ def scan_specifiers(text: str, line_of) -> list[ImportSpec]:
             or prev_word in _REGEX_KEYWORDS
         ):
             regex_end = _skip_regex(text, index)
-            if regex_end is not None:
+            if regex_end is not None and regex_end <= limit:
                 index = regex_end
                 prev_char = "/"
                 prev_word = None
                 continue
         if _is_ident_start(char):
             end = _ident_end(text, index)
+            if end > limit:
+                end = limit
             word = text[index:end]
             if word == "import" and prev_char != ".":
                 index = _try_import(text, end, add)
@@ -514,11 +542,12 @@ def scan_specifiers(text: str, line_of) -> list[ImportSpec]:
                 continue
             if word == "require" and prev_char != ".":
                 paren = _skip_ws_comments(text, end)
-                if paren < length and text[paren] == "(":
+                if paren < limit and text[paren] == "(":
                     arg = _skip_ws_comments(text, paren + 1)
-                    if arg < length and text[arg] in "'\"":
+                    if arg < limit and text[arg] in "'\"":
                         spec, after = _string_content(text, arg)
-                        add(arg, spec)
+                        if _call_tail_ok(text, after):
+                            add(arg, spec)
                         index = after
                         prev_char = "'"
                         prev_word = None
@@ -530,6 +559,16 @@ def scan_specifiers(text: str, line_of) -> list[ImportSpec]:
         index += 1
         prev_char = char
         prev_word = None
+
+
+def scan_specifiers(text: str, line_of) -> list[ImportSpec]:
+    """从 JS/TS 代码文本里抽取静态 import / 动态 import() / require() / 再导出说明符。"""
+    specs: list[ImportSpec] = []
+
+    def add(position: int, specifier: str) -> None:
+        specs.append(ImportSpec(specifier, line_of(position)))
+
+    _scan_range(text, 0, len(text), add)
     return specs
 
 
@@ -541,18 +580,39 @@ _SFC_OPEN_RE = re.compile(r"<(script|template|style)\b[^>]*>", re.IGNORECASE)
 _VUE_SCRIPT_CLOSE_RE = re.compile(r"</script\s*>", re.IGNORECASE)
 
 
+def _mask_html_comments(text: str) -> str:
+    """把 HTML 注释 `<!-- ... -->` 抹成空格（保留换行与长度），供 SFC 块配对扫描。"""
+    if "<!--" not in text:
+        return text
+    chars = list(text)
+    length = len(text)
+    index = 0
+    while True:
+        start = text.find("<!--", index)
+        if start < 0:
+            break
+        end = text.find("-->", start + 4)
+        end = length if end < 0 else end + 3
+        for pos in range(start, end):
+            if chars[pos] != "\n":
+                chars[pos] = " "
+        index = end
+    return "".join(chars)
+
+
 def vue_script_code(text: str) -> str:
     """把 `.vue` 的 <template>/<style> 与标签本身抹成空格（保留换行），只留 <script> 内容。"""
     length = len(text)
+    scan_text = _mask_html_comments(text)
     keep: list[tuple[int, int]] = []
     pos = 0
     while pos < length:
-        match = _SFC_OPEN_RE.search(text, pos)
+        match = _SFC_OPEN_RE.search(scan_text, pos)
         if match is None:
             break
         tag = match.group(1).lower()
         if tag == "script":
-            close = _VUE_SCRIPT_CLOSE_RE.search(text, match.end())
+            close = _VUE_SCRIPT_CLOSE_RE.search(scan_text, match.end())
             end = close.start() if close is not None else length
             keep.append((match.end(), end))
             pos = close.end() if close is not None else length
@@ -562,7 +622,7 @@ def vue_script_code(text: str) -> str:
         scan = match.end()
         nested = re.compile(rf"<{tag}\b[^>]*>|</{tag}\s*>", re.IGNORECASE)
         while depth > 0 and scan < length:
-            token = nested.search(text, scan)
+            token = nested.search(scan_text, scan)
             if token is None:
                 scan = length
                 break
@@ -813,7 +873,8 @@ def selftest() -> int:
         not_contains=["@scope/pkg/deep"],
     )
 
-    # ⑤ 动态 import / require 未声明报行号；变量实参与相对路径不报。
+    # ⑤ 动态 import / require 未声明报行号（含模板 ${...} 插值内）；变量实参、相对路径与
+    #    字符串拼接实参不报。
     check(
         "dynamic import and require undeclared report lines",
         {"dependencies": {"vue-router": "^4.4.0"}},
@@ -824,16 +885,24 @@ def selftest() -> int:
                 "const local = await import('./x')\n"
                 "const req = require('left-pad')\n"
                 "const dynamicArg = await import(name)\n"
+                "const interp = `${await import('interp-pkg')}`\n"
+                "const interpReq = `${require('interp-req')}`\n"
+                "const concat = await import('a' + 'b')\n"
+                "const concatReq = require('c' + 'd')\n"
             )
         },
         expected_rc=1,
         contains=[
             "apps/webui/frontend/src/dyn.ts:2: undeclared frontend dependency '@scope/missing'",
             "apps/webui/frontend/src/dyn.ts:4: undeclared frontend dependency 'left-pad'",
+            "apps/webui/frontend/src/dyn.ts:6: undeclared frontend dependency 'interp-pkg'",
+            "apps/webui/frontend/src/dyn.ts:7: undeclared frontend dependency 'interp-req'",
         ],
         not_contains=[
             "undeclared frontend dependency 'vue-router'",
             "undeclared frontend dependency 'name'",
+            "undeclared frontend dependency 'a'",
+            "undeclared frontend dependency 'c'",
         ],
     )
 
@@ -857,12 +926,14 @@ def selftest() -> int:
         not_contains=["commented-out", "blocked-out", "string-fake", "template-fake"],
     )
 
-    # ⑦ .vue 模板文案不扫、多 <script> 块行号为绝对行号。
+    # ⑦ .vue 模板文案不扫、HTML 注释里的 <template>/<style> 字样不破坏块配对、多 <script>
+    #    块行号为绝对行号。
     check(
         "vue template ignored and second script block line number",
         {"dependencies": {}},
         {
             "components/Foo.vue": (
+                "<!-- <template #header> 说明：文本里也有 <style> 字样 -->\n"
                 "<template>\n"
                 "  <div>import fake from 'template-only'</div>\n"
                 "</template>\n"
@@ -879,13 +950,14 @@ def selftest() -> int:
         },
         expected_rc=1,
         contains=[
-            "apps/webui/frontend/src/components/Foo.vue:11: "
+            "apps/webui/frontend/src/components/Foo.vue:12: "
             "undeclared frontend dependency 'vue'"
         ],
         not_contains=["template-only"],
     )
 
-    # ⑧ 多行静态 import / import type / export-from：报说明符所在行。
+    # ⑧ 多行静态 import / import type / export-from / 副作用 / 命名空间 / export * as：
+    #    报说明符所在行；require 的字符串拼接实参跳过。
     check(
         "multiline import type and re-export specifiers report specifier line",
         {"dependencies": {}},
@@ -899,6 +971,10 @@ def selftest() -> int:
                 "export { x } from 'reexport-pkg'\n"
                 "export type { Y } from 'reexport-missing'\n"
                 "export * from 'star-missing'\n"
+                "import 'side-missing'\n"
+                "import * as ns from 'ns-missing'\n"
+                "export * as re from 'export-ns-missing'\n"
+                "const concat = require('x' + 'y')\n"
                 "export const onExport = 1\n"
             )
         },
@@ -909,7 +985,11 @@ def selftest() -> int:
             "apps/webui/frontend/src/imports.ts:6: undeclared frontend dependency 'reexport-pkg'",
             "apps/webui/frontend/src/imports.ts:7: undeclared frontend dependency 'reexport-missing'",
             "apps/webui/frontend/src/imports.ts:8: undeclared frontend dependency 'star-missing'",
+            "apps/webui/frontend/src/imports.ts:9: undeclared frontend dependency 'side-missing'",
+            "apps/webui/frontend/src/imports.ts:10: undeclared frontend dependency 'ns-missing'",
+            "apps/webui/frontend/src/imports.ts:11: undeclared frontend dependency 'export-ns-missing'",
         ],
+        not_contains=["undeclared frontend dependency 'x'"],
     )
 
     # ⑨ .js / .mjs / .tsx 也被扫描（.tsx 的 JSX 文本撇号不吞后续 import）。
@@ -992,8 +1072,9 @@ def selftest() -> int:
         f"selftest OK: {case_count} cases (declared across four fields + ignored specifiers "
         "+ vue script green / #1373 transitive-only view+lezer red with file:line / #1373 "
         "fixed shape green / scoped subpath reports package root / dynamic import+require "
-        "lines / comments+strings+templates+regex green / vue template ignored + second "
-        "script absolute line / multiline+type+re-export lines / js+mjs+tsx scanned / "
+        "lines incl template interpolation, concat skipped / comments+strings+templates+regex "
+        "green / vue template+html comment ignored + second script absolute line / "
+        "multiline+type+re-export+side-effect+namespace lines / js+mjs+tsx scanned / "
         "invalid package.json exit 2 / dependency field type exit 2 / missing src exit 2 / "
         "missing package.json exit 2 / missing root exit 2)"
     )

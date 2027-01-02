@@ -11,9 +11,12 @@
 3. 相对路径（`.`）、`@/` 别名、`node:` 内建、`/` 开头绝对资源、`#` 内部导入不报；
 4. 按包名比对（含 `@scope/name` 根提取，子路径 `@scope/pkg/deep/path` 报 `@scope/pkg`，
    `echarts/core` 报 `echarts`）；动态 `import()`、`require()`、静态多行 import、
-   `import type`、`export ... from` 均覆盖；
+   `import type`、`export ... from`、副作用 `import '...'`、命名空间 `import * as` /
+   `export * as`、模板 `${...}` 插值内的动态 import/require 均覆盖；字符串拼接实参
+   （`import('a' + 'b')`）静态不可判定，跳过；
 5. 注释 / 字符串 / 模板串 / 正则里的假 import 不误报；`.vue` 只扫 `<script>` 块，
-   `<template>` 文本不扫，多 `<script>` 块行号为文件绝对行号；
+   `<template>` 文本不扫，HTML 注释里的 `<template>` / `<style>` 字样不破坏块配对，
+   多 `<script>` 块行号为文件绝对行号；
 6. 环境错误（package.json 非法 / 缺 `src` / 缺 root / 依赖字段类型非法）→ exit 2；
 7. 检查器自带 `--selftest` 可重复运行。
 
@@ -207,6 +210,10 @@ class FrontendImportDepsTest(unittest.TestCase):
                 "const local = await import('./x')\n"
                 "const req = require('left-pad')\n"
                 "const dynamicArg = await import(name)\n"
+                "const interp = `${await import('interp-pkg')}`\n"
+                "const interpReq = `${require('interp-req')}`\n"
+                "const concat = await import('a' + 'b')\n"
+                "const concatReq = require('c' + 'd')\n"
             ),
         }
         package = {"dependencies": {"vue-router": "^4.4.0"}}
@@ -220,8 +227,50 @@ class FrontendImportDepsTest(unittest.TestCase):
             f"{FRONTEND}/src/main.ts:4: undeclared frontend dependency 'left-pad'",
             result.stdout,
         )
+        self.assertIn(
+            f"{FRONTEND}/src/main.ts:6: undeclared frontend dependency 'interp-pkg'",
+            result.stdout,
+        )
+        self.assertIn(
+            f"{FRONTEND}/src/main.ts:7: undeclared frontend dependency 'interp-req'",
+            result.stdout,
+        )
         self.assertNotIn("undeclared frontend dependency 'vue-router'", result.stdout)
         self.assertNotIn("undeclared frontend dependency 'name'", result.stdout)
+        self.assertNotIn("undeclared frontend dependency 'a'", result.stdout)
+        self.assertNotIn("undeclared frontend dependency 'c'", result.stdout)
+
+    def test_side_effect_and_namespace_import_forms(self) -> None:
+        sources = {
+            "forms.ts": (
+                "import 'side-effect-pkg'\n"
+                "import * as ns from 'namespace-pkg'\n"
+                "export * as re from 'export-ns-pkg'\n"
+            ),
+        }
+        missing = self._run_fixture({"dependencies": {}}, sources)
+        self.assertEqual(missing.returncode, 1, missing.stdout + missing.stderr)
+        for line, package in (
+            (1, "side-effect-pkg"),
+            (2, "namespace-pkg"),
+            (3, "export-ns-pkg"),
+        ):
+            self.assertIn(
+                f"{FRONTEND}/src/forms.ts:{line}: "
+                f"undeclared frontend dependency '{package}'",
+                missing.stdout,
+            )
+        declared = self._run_fixture(
+            {
+                "dependencies": {
+                    "side-effect-pkg": "^1.0.0",
+                    "namespace-pkg": "^1.0.0",
+                    "export-ns-pkg": "^1.0.0",
+                }
+            },
+            sources,
+        )
+        self.assertEqual(declared.returncode, 0, declared.stdout + declared.stderr)
 
     def test_comments_strings_templates_and_regex_literals_do_not_false_positive(self) -> None:
         sources = {
@@ -262,6 +311,24 @@ class FrontendImportDepsTest(unittest.TestCase):
             result.stdout,
         )
         self.assertNotIn("template-only", result.stdout)
+
+    def test_vue_html_comments_do_not_drop_script_blocks(self) -> None:
+        vue = (
+            "<!-- <template #header> 说明：文本里也有 <style> 字样 -->\n"
+            "<template>\n"
+            "  <div>ok</div>\n"
+            "</template>\n"
+            "<script setup lang=\"ts\">\n"
+            "import { ref } from 'vue'\n"
+            "</script>\n"
+        )
+        result = self._run_fixture({"dependencies": {}}, {"components/Bad.vue": vue})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(
+            f"{FRONTEND}/src/components/Bad.vue:6: "
+            "undeclared frontend dependency 'vue'",
+            result.stdout,
+        )
 
     def test_multiline_type_and_reexport_specifiers(self) -> None:
         sources = {
