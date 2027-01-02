@@ -26,7 +26,8 @@ import StrategyFileTrashPanel from '@/components/strategy/StrategyFileTrashPanel
 import {
   entryIconName,
   StrategyFileIcon,
-  strategyFileIconName,
+  strategyShortcutIconName,
+  strategyTabIconName,
 } from '@/components/strategy/strategyFileIcons'
 import {
   strategyFileBaseName,
@@ -233,12 +234,6 @@ const unsavedConfirmText = computed<string>(() => (
 
 function depthClass(depth: number): string {
   return `strategy-file-tree__row--depth-${Math.min(depth, 4)}`
-}
-
-function shortcutIconName(shortcut: StrategyWorkspaceShortcut): string {
-  if (shortcut.kind === 'log_dir') return 'explorer-type-doc'
-  if (shortcut.in_root && shortcut.path) return strategyFileIconName(shortcut.path)
-  return 'explorer-file'
 }
 
 function iconForEntry(entry: StrategyWorkspaceEntry): string {
@@ -1030,7 +1025,7 @@ onBeforeUnmount(() => {
                 :data-shortcut-key="shortcut.key"
                 @click="openShortcut(shortcut)"
               >
-                <StrategyFileIcon :name="shortcutIconName(shortcut)" />
+                <StrategyFileIcon :name="strategyShortcutIconName(shortcut)" />
                 <span class="strategy-file-workspace__shortcut-label">{{ shortcut.label }}</span>
               </button>
             </li>
@@ -1593,6 +1588,7 @@ onBeforeUnmount(() => {
                 :data-tab-key="tab.key"
                 @click="activateTab(tab.key)"
               >
+                <StrategyFileIcon :name="strategyTabIconName(tab)" />
                 <span class="strategy-file-workspace__tab-label">{{ tab.label }}</span>
                 <span
                   v-if="dirtyByTab[tab.key]"

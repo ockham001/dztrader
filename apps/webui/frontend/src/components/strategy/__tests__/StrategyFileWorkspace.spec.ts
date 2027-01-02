@@ -348,6 +348,7 @@ describe('StrategyFileWorkspace · 根目录 / 快捷入口 / state（#1313）',
       entry({ name: 'run.sh', path: 'run.sh' }),
       entry({ name: 's.toml', path: 's.toml' }),
       entry({ name: 'a.txt', path: 'a.txt' }),
+      entry({ name: 'app.log', path: 'app.log', is_log: true }),
       entry({ name: 'unknown.xyz', path: 'unknown.xyz' }),
       entry({ name: 'native', path: 'native', text: false, binary: true }),
     ]))
@@ -356,19 +357,68 @@ describe('StrategyFileWorkspace · 根目录 / 快捷入口 / state（#1313）',
 
     const iconOf = (path: string) => w.find(`[data-entry-path="${path}"] [data-icon-name]`).attributes('data-icon-name')
     expect(iconOf('src')).toBe('explorer-folder-closed')
-    expect(iconOf('a.py')).toBe('explorer-lang-python')
-    expect(iconOf('a.c')).toBe('explorer-lang-c')
-    expect(iconOf('a.cpp')).toBe('explorer-lang-c-plus')
-    expect(iconOf('a.h')).toBe('explorer-lang-h')
-    expect(iconOf('a.json')).toBe('explorer-lang-json')
-    expect(iconOf('a.yaml')).toBe('explorer-lang-yaml')
-    expect(iconOf('README.md')).toBe('explorer-file-readme')
-    expect(iconOf('run.sh')).toBe('explorer-type-bash')
-    expect(iconOf('s.toml')).toBe('explorer-file-settings')
-    expect(iconOf('a.txt')).toBe('explorer-type-doc')
-    expect(iconOf('unknown.xyz')).toBe('explorer-file')
-    expect(iconOf('native')).toBe('explorer-file')
+    expect(iconOf('a.py')).toBe('material-python')
+    expect(iconOf('a.c')).toBe('material-c')
+    expect(iconOf('a.cpp')).toBe('material-cpp')
+    expect(iconOf('a.h')).toBe('material-h')
+    expect(iconOf('a.json')).toBe('material-json')
+    expect(iconOf('a.yaml')).toBe('material-yaml')
+    expect(iconOf('README.md')).toBe('material-readme')
+    expect(iconOf('run.sh')).toBe('material-console')
+    expect(iconOf('s.toml')).toBe('material-toml')
+    expect(iconOf('a.txt')).toBe('material-document')
+    expect(iconOf('app.log')).toBe('material-log')
+    expect(iconOf('unknown.xyz')).toBe('material-file')
+    expect(iconOf('native')).toBe('material-file')
+    // 彩色文件类型图标：走 /icons/material/ 且带彩色类；BIN / LOG 文字徽章保持不变
+    const pyIcon = w.find('[data-entry-path="a.py"] [data-icon-name]')
+    expect(pyIcon.classes()).toContain('strategy-file-icon--material')
+    expect(pyIcon.attributes('style')).toContain('/icons/material/python.svg')
     expect(w.find('[data-entry-path="native"] [data-test="strategy-file-badge-bin"]').text()).toBe('BIN')
+    expect(w.find('[data-entry-path="app.log"] [data-test="strategy-file-badge-log"]').text()).toBe('LOG')
+    // 目录仍为单色内置图标（/icons/builtin/，无彩色类）
+    const folderIcon = w.find('[data-entry-path="src"] [data-icon-name]')
+    expect(folderIcon.classes()).not.toContain('strategy-file-icon--material')
+    expect(folderIcon.attributes('style')).toContain('/icons/builtin/explorer-folder-closed.svg')
+  })
+
+  it('已登记快捷入口与编辑器标签页共用同一 Material 彩色映射；目录两态图标保持内置单色', async () => {
+    const w = mountWorkspace()
+    await settle()
+
+    const shortcutIcon = (key: string) => w
+      .find(`[data-test="strategy-file-shortcut"][data-shortcut-key="${key}"] [data-icon-name]`)
+      .attributes('data-icon-name')
+    expect(shortcutIcon('entry_source')).toBe('material-file')
+    expect(shortcutIcon('config')).toBe('material-json')
+    expect(shortcutIcon('readme')).toBe('material-readme')
+    expect(shortcutIcon('logs')).toBe('material-log')
+
+    await w.find('[data-test="strategy-file-tree-file"][data-entry-path="strategy.py"]').trigger('click')
+    await settle()
+    const pathTab = w.find('[data-test="strategy-file-tab"][data-tab-key="path:strategy.py"]')
+    expect(pathTab.find('[data-icon-name]').attributes('data-icon-name')).toBe('material-python')
+    expect(pathTab.find('[data-icon-name]').classes()).toContain('strategy-file-icon--material')
+
+    await w.find('[data-test="strategy-file-shortcut"][data-shortcut-key="readme"]').trigger('click')
+    await settle()
+    expect(w.find('[data-test="strategy-file-tab"][data-tab-key="kind:readme"] [data-icon-name]')
+      .attributes('data-icon-name')).toBe('material-readme')
+
+    await w.find('[data-test="strategy-file-shortcut"][data-shortcut-key="config"]').trigger('click')
+    await settle()
+    expect(w.find('[data-test="strategy-file-tab"][data-tab-key="path:config.json"] [data-icon-name]')
+      .attributes('data-icon-name')).toBe('material-json')
+
+    await w.find('[data-test="strategy-file-shortcut"][data-shortcut-key="logs"]').trigger('click')
+    await settle()
+    expect(w.find('[data-test="strategy-file-tab"][data-tab-key="logs"] [data-icon-name]')
+      .attributes('data-icon-name')).toBe('material-log')
+
+    await w.find('[data-test="strategy-file-shortcut"][data-shortcut-key="entry_source"]').trigger('click')
+    await settle()
+    expect(w.find('[data-test="strategy-file-tab"][data-tab-key="kind:entry_source"] [data-icon-name]')
+      .attributes('data-icon-name')).toBe('material-file')
   })
 })
 
