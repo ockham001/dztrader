@@ -302,6 +302,10 @@ const CONTRAST_PAIRS: readonly ContrastPair[] = [
   // 选中文字永远用当前主题的正文色。实测浅 #0F1115 on #D4D4D4 = 12.75:1、深 #F9FAFB on
   // #43454A = 9.18:1，均远超 4.5:1；--selection-bg 三段字面值在 theme.css。
   { id: 'selection-text-on-selection', usage: '选中文本（方案 B 灰阶选区，#1373）', fg: '--selection-fg', bg: '--selection-bg', base: '--bg-base-default', min: 4.5 },
+  // #1373：日志查看器 critical 级别色收编为 --log-critical（GitHub invalid 槽位），承载级别标签
+  // 文字（LogViewerTab .log-level-tag / LogLevelControlTab）与图表分类色。实测浅 #82071E on
+  // #F9FAFB = 10.06:1、深 #FFA198 on #1B1B1C = 8.85:1。
+  { id: 'log-critical-on-card', usage: '日志 critical 级别标签文字 on 卡片底（#1373）', fg: '--log-critical', bg: '--bg-card', base: '--bg-card', min: 4.5 },
 ]
 
 interface ContrastViolation {

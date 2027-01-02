@@ -8,7 +8,7 @@
  * prefers-color-scheme 判定并观察变化。选区层主题消费 theme.css 的
  * --selection-bg / --selection-fg（本模块只引用 var()）。
  */
-import { EditorView } from '@codemirror/view'
+import { EditorView } from 'codemirror'
 import { HighlightStyle, syntaxHighlighting } from '@codemirror/language'
 import type { Extension } from '@codemirror/state'
 import { tags } from '@lezer/highlight'

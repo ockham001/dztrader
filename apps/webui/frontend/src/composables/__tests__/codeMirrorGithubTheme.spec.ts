@@ -216,6 +216,11 @@ describe('isAppDarkTheme / observeAppDarkTheme（#1373）', () => {
     expect(onChange).toHaveBeenCalledTimes(1)
     expect(onChange).toHaveBeenLastCalledWith(true)
 
+    // 主题判定未变化（class 变了但仍为 dark）时不重复回调
+    document.documentElement.classList.add('unchanged-theme')
+    await flushMutations()
+    expect(onChange).toHaveBeenCalledTimes(1)
+
     document.documentElement.classList.remove('dark')
     await flushMutations()
     expect(onChange).toHaveBeenCalledTimes(2)
@@ -237,6 +242,10 @@ describe('isAppDarkTheme / observeAppDarkTheme（#1373）', () => {
     media.fire(true)
     expect(onChange).toHaveBeenCalledTimes(1)
     expect(onChange).toHaveBeenLastCalledWith(true)
+
+    // matchMedia 重复事件未改变主题时不重复回调
+    media.fire(true)
+    expect(onChange).toHaveBeenCalledTimes(1)
 
     media.fire(false)
     expect(onChange).toHaveBeenCalledTimes(2)

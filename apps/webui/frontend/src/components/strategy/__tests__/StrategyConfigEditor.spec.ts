@@ -64,6 +64,53 @@ describe('StrategyConfigEditor（#1009，真实 CodeMirror 6 挂载）', () => {
     document.documentElement.classList.remove('dark', 'light')
   })
 
+  it('#1373：GitHub Light/Dark 高亮随 html.dark 切换；选区主题注入；unmount 断开主题观察', async () => {
+    const disconnectSpy = vi.spyOn(MutationObserver.prototype, 'disconnect')
+    try {
+      // 本 describe 首个 EditorView 挂载：挂载前 head 里不应已有选区主题样式（否则断言无判别力）
+      const headStyles = (): string =>
+        Array.from(document.head.querySelectorAll('style'))
+          .map((style) => style.textContent ?? '')
+          .join('\n')
+      expect(headStyles(), '挂载前不应已有选区主题样式').not.toContain('var(--selection-bg)')
+
+      const w = mountEditor()
+      await nextTick()
+      const view = editorView(w)
+
+      // 浅色：GitHub Light keyword 色；选区主题的 var() 引用已注入
+      expect(view.state.facet(EditorView.darkTheme)).toBe(false)
+      const lightKeyword = keywordClass(view)
+      const styles = headStyles()
+      expect(styles).toContain('var(--selection-bg)')
+      expect(styles).toContain('var(--selection-fg)')
+
+      // 切到深色：darkTheme flag 与 keyword 高亮样式都切换
+      document.documentElement.classList.add('dark')
+      await settleTheme()
+      expect(view.state.facet(EditorView.darkTheme)).toBe(true)
+      const darkKeyword = keywordClass(view)
+      expect(darkKeyword).not.toBe(lightKeyword)
+
+      // 移除 dark 回到浅色
+      document.documentElement.classList.remove('dark')
+      await settleTheme()
+      expect(view.state.facet(EditorView.darkTheme)).toBe(false)
+      expect(keywordClass(view)).toBe(lightKeyword)
+
+      // unmount 断开 MutationObserver，之后 class 变化不再触发 dispatch
+      const dispatchSpy = vi.spyOn(view, 'dispatch')
+      w.unmount()
+      wrappers.pop()
+      expect(disconnectSpy).toHaveBeenCalled()
+      document.documentElement.classList.add('dark')
+      await settleTheme()
+      expect(dispatchSpy).not.toHaveBeenCalled()
+    } finally {
+      disconnectSpy.mockRestore()
+    }
+  })
+
   it('挂载出 .cm-content，渲染初始文档与 aria-label；JSON / YAML / 纯文本格式均可挂载', async () => {
     const w = mountEditor({ format: '/data/stg/config.json' })
     await nextTick()
@@ -156,47 +203,6 @@ describe('StrategyConfigEditor（#1009，真实 CodeMirror 6 挂载）', () => {
     expect(document.querySelector('.cm-content')).toBeNull()
   })
 
-  it('#1373：GitHub Light/Dark 高亮随 html.dark 切换；选区主题注入；unmount 断开主题观察', async () => {
-    const disconnectSpy = vi.spyOn(MutationObserver.prototype, 'disconnect')
-    try {
-      const w = mountEditor()
-      await nextTick()
-      const view = editorView(w)
-
-      // 浅色：GitHub Light keyword 色；选区主题的 var() 引用已注入
-      expect(view.state.facet(EditorView.darkTheme)).toBe(false)
-      const lightKeyword = keywordClass(view)
-      const styles = Array.from(document.head.querySelectorAll('style'))
-        .map((style) => style.textContent ?? '')
-        .join('\n')
-      expect(styles).toContain('var(--selection-bg)')
-      expect(styles).toContain('var(--selection-fg)')
-
-      // 切到深色：darkTheme flag 与 keyword 高亮样式都切换
-      document.documentElement.classList.add('dark')
-      await settleTheme()
-      expect(view.state.facet(EditorView.darkTheme)).toBe(true)
-      const darkKeyword = keywordClass(view)
-      expect(darkKeyword).not.toBe(lightKeyword)
-
-      // 移除 dark 回到浅色
-      document.documentElement.classList.remove('dark')
-      await settleTheme()
-      expect(view.state.facet(EditorView.darkTheme)).toBe(false)
-      expect(keywordClass(view)).toBe(lightKeyword)
-
-      // unmount 断开 MutationObserver，之后 class 变化不再触发 dispatch
-      const dispatchSpy = vi.spyOn(view, 'dispatch')
-      w.unmount()
-      wrappers.pop()
-      expect(disconnectSpy).toHaveBeenCalled()
-      document.documentElement.classList.add('dark')
-      await settleTheme()
-      expect(dispatchSpy).not.toHaveBeenCalled()
-    } finally {
-      disconnectSpy.mockRestore()
-    }
-  })
 })
 
 describe('StrategyConfigEditor · 语言按需懒加载（#1314）', () => {
